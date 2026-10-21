@@ -12,6 +12,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -22,6 +23,8 @@ _PROVIDER_ALIASES = {
     "anthropic": "anthropic",
     "openai-codex": "openai-codex", "codex": "openai-codex",
     "zai": "zai", "glm": "zai", "z-ai": "zai", "z.ai": "zai", "zhipu": "zai",
+    "copilot": "copilot", "github-copilot": "copilot", "github": "copilot",
+    "github-models": "copilot",
 }
 
 # A window at/above this utilisation is blocking (APIs round: 100 % may be 99.6).
@@ -33,12 +36,29 @@ MIN_RESUME_DELAY_SECONDS = 120
 FALLBACK_RESUME_DELAY_SECONDS = 30 * 60
 _CACHE_TTL_SECONDS = 60
 
+# Subscriptions billed by a MONTHLY allowance (no 5-hour/weekly windows). Once one
+# reports its allowance spent, it stays benched until the next month boundary:
+# GitHub resets Copilot premium requests on the 1st at 00:00 UTC.
+MONTHLY_PROVIDERS = frozenset({"copilot"})
+
+
+def next_month_start_epoch(now: float) -> float:
+    """Epoch of the next 1st-of-month 00:00 UTC strictly after ``now``."""
+    t = datetime.fromtimestamp(now, tz=timezone.utc)
+    year, month = (t.year + 1, 1) if t.month == 12 else (t.year, t.month + 1)
+    return datetime(year, month, 1, tzinfo=timezone.utc).timestamp()
+
+
 # Error-text signatures of a subscription usage-window halt (case-insensitive).
 # Used only when the usage API cannot confirm an exhausted window.
 _TEXT_SIGNATURES = {
     "anthropic": re.compile(r"usage limit|limit reached|out of extra usage", re.I),
     "openai-codex": re.compile(r"usage_limit_reached|usage limit", re.I),
     "zai": re.compile(r"\b13(?:08|10)\b|usage limit|limit exhausted", re.I),
+    # GitHub Copilot: 402 {"error":{"code":"quota_exceeded","message":"You have no quota"}}.
+    # Monthly allowance (MONTHLY_PROVIDERS): a halt benches it until the 1st of next month.
+    "copilot": re.compile(r"quota_exceeded|you have no quota|overage_limit_reached|"
+                          r"exhausted your premium|credit limit", re.I),
 }
 
 # Z.AI quota rows: (unit, number) -> label. unit 3 = hours, unit 6 = weeks.
@@ -57,7 +77,7 @@ class Window:
 class Halt:
     provider: str
     resume_epoch: float
-    source: str  # "usage_api" | "error_text" | "fallback"
+    source: str  # "usage_api" | "error_text" | "fallback" | "monthly"
 
 
 def normalize_provider(provider: Any) -> Optional[str]:
@@ -197,6 +217,10 @@ def classify_halt(
     if status_code != 429 and not text_match:
         return None
     now = time.time() if now is None else now
+    if canonical in MONTHLY_PROVIDERS:
+        # Spent monthly allowance: no usage API to ask, the reset is the month boundary.
+        # A bare 429 without quota text is a throttle, not a spent allowance.
+        return Halt(canonical, next_month_start_epoch(now), "monthly") if text_match else None
     fetch = fetch or fetch_windows_cached  # resolved at call time so tests can monkeypatch
     try:
         windows = fetch(canonical)

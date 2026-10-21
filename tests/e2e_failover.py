@@ -1,0 +1,157 @@
+"""End-to-end failover check in a throwaway HERMES_HOME. No real provider, no real
+quota, your real ~/.hermes is never touched. Run with Hermes's interpreter:
+
+    "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/e2e_failover.py
+
+A (failover): primary zai -> fake server answering 429/1308; fallback_providers = one
+   fake OpenAI-compatible route answering E2E-OK. Expect: reply E2E-OK, zai hit
+   before the ok route, no resume job, no session marker.
+B (wait): same primary, no fallback. Expect: one resume job in `hermes cron list`,
+   a marker with mode=wait; the generated script says "early" (fires too soon), and
+   after back-dating the marker it says "hop" (zai still recorded as halted).
+C (copilot bench): fallback = [copilot (402 quota_exceeded), ok]. Run 1 tries copilot once
+   and benches it until the 1st of next month 00:00 UTC; run 2 never sends copilot a request.
+"""
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+PORT = 8765
+
+
+def wait_port():
+    for _ in range(50):
+        try:
+            socket.create_connection(("127.0.0.1", PORT), timeout=0.2).close()
+            return
+        except OSError:
+            time.sleep(0.1)
+    raise SystemExit("fake server did not start")
+
+
+def make_home(base: Path, name: str, fallback_yaml: str) -> Path:
+    home = base / name
+    shutil.copytree(ROOT, home / "plugins" / "hermes-autoretry-limit",
+                    ignore=shutil.ignore_patterns(".git", "state", "__pycache__", ".hermes", "tests"))
+    (home / "config.yaml").write_text(
+        f"model:\n  provider: zai\n  default: glm-4.6\n  base_url: http://127.0.0.1:{PORT}/zai/v4\n"
+        f"  context_length: 128000\n{fallback_yaml}"
+        "plugins:\n  enabled:\n    - hermes-autoretry-limit\n", encoding="utf-8")
+    seed_copilot_jwt(home)
+    return home
+
+
+# Hermes only accepts gho_/github_pat_/ghu_ Copilot tokens and exchanges them at
+# api.github.com. Pre-seeding the profile's exchanged-token cache (hermes_cli/copilot_auth.py
+# _load_jwt_from_disk) keeps the copilot route fully offline: no request ever leaves 127.0.0.1.
+COPILOT_TOKEN = "github_pat_e2edummy"
+
+
+def seed_copilot_jwt(home: Path) -> None:
+    fp = hashlib.sha256(COPILOT_TOKEN.encode()).hexdigest()[:16]  # copilot_auth._token_fingerprint
+    (home / ".copilot_jwt.json").write_text(json.dumps({fp: {
+        "api_token": "e2e-dummy-copilot-api-token", "expires_at": time.time() + 3600,
+        "base_url": f"http://127.0.0.1:{PORT}/copilot/v1"}}), encoding="utf-8")
+
+
+OK_ROUTE = (f"  - provider: custom\n    model: fake-ok\n"
+            f"    base_url: http://127.0.0.1:{PORT}/ok/v1\n    key_env: FAKE_OK_KEY\n")
+COPILOT_ROUTE = f"  - provider: copilot\n    model: gpt-5\n    base_url: http://127.0.0.1:{PORT}/copilot/v1\n"
+
+
+def hermes(home: Path, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    env = dict(os.environ, HERMES_HOME=str(home), GLM_API_KEY="e2e-dummy", FAKE_OK_KEY="e2e-dummy",
+               COPILOT_GITHUB_TOKEN=COPILOT_TOKEN,
+               GLM_BASE_URL=f"http://127.0.0.1:{PORT}/zai/v4")
+    return subprocess.run(["hermes", *args], env=env, capture_output=True, text=True, timeout=timeout)
+
+
+def markers(home: Path):
+    state = home / "plugins" / "hermes-autoretry-limit" / "state"
+    return [p for p in state.glob("*.json") if p.name != "provider_halts.json"] if state.exists() else []
+
+
+def main() -> int:
+    tmp = os.environ.get("TMPDIR")  # git-bash exports an MSYS path like /tmp that native Python cannot use
+    base = Path(tempfile.mkdtemp(prefix="autoretry-e2e-", dir=tmp if tmp and os.path.isdir(tmp) else None))
+    log = base / "requests.log"
+    server = subprocess.Popen([sys.executable, str(ROOT / "tests" / "fake_provider_server.py"), str(PORT), str(log)])
+    try:
+        wait_port()
+
+        # --- A: failover -------------------------------------------------------------
+        home = make_home(base, "a", "fallback_providers:\n" + OK_ROUTE)
+        out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+        print("A stdout:", out.stdout[-300:].strip(), "| rc", out.returncode)
+        posts = [line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("POST")]
+        print("A requests:", posts)
+        assert "E2E-OK" in out.stdout, out.stderr[-2000:]
+        assert posts and posts[0].startswith("POST /zai/"), posts
+        assert any(p.startswith("POST /ok/") for p in posts), posts
+        assert markers(home) == [], "failover mode must not leave a pending resume"
+        assert "hermes-autoretry-limit-" not in hermes(home, "cron", "list").stdout
+        print("A OK: switched provider in-turn, nothing scheduled")
+
+        # --- B: everything exhausted -> wait ----------------------------------------
+        home = make_home(base, "b", "")
+        out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+        print("B rc", out.returncode, "| tail:", (out.stdout + out.stderr)[-300:].strip())
+        found = markers(home)
+        assert len(found) == 1, found
+        marker = json.loads(found[0].read_text(encoding="utf-8"))
+        assert marker["mode"] == "wait" and marker["provider"] == "zai", marker
+        assert "hermes-autoretry-limit-" in hermes(home, "cron", "list").stdout
+        script = home / "scripts" / f"autoresume_{found[0].stem}.py"
+        env = dict(os.environ, HERMES_HOME=str(home))
+        run = lambda: subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120).stdout
+        assert run().strip().endswith(": early"), "fired 30 min early must be gated"
+        marker["fire_at"] = marker["reset_at"] = "2000-01-01T00:00:00+00:00"
+        found[0].write_text(json.dumps(marker), encoding="utf-8")
+        assert run().strip().endswith(": hop"), "zai still recorded halted -> re-check later"
+        print("B OK: one resume scheduled; script gates 'early' and hops while closed")
+
+        # --- C: Copilot monthly bench ------------------------------------------------
+        home = make_home(base, "c", "fallback_providers:\n" + COPILOT_ROUTE + OK_ROUTE)
+        start = len(log.read_text(encoding="utf-8").splitlines())
+        out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+        posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
+        print("C run 1 requests:", posts)
+        if not any(p.startswith("POST /copilot/") for p in posts):
+            print("C SKIPPED: Hermes would not bind the copilot route offline (token exchange?); "
+                  "rely on tests/hermes_integration_check.py for the bench")
+        else:
+            assert "E2E-OK" in out.stdout, out.stderr[-2000:]
+            halts = json.loads((home / "plugins" / "hermes-autoretry-limit" / "state" /
+                                "provider_halts.json").read_text(encoding="utf-8"))
+            month = datetime.fromtimestamp(halts["copilot"], tz=timezone.utc)
+            assert (month.day, month.hour, month.minute) == (1, 0, 0) and halts["copilot"] > time.time(), halts
+            start = len(log.read_text(encoding="utf-8").splitlines())
+            out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+            posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
+            print("C run 2 requests:", posts)
+            assert "E2E-OK" in out.stdout, out.stderr[-2000:]
+            assert not any(p.startswith("POST /copilot/") for p in posts), "benched copilot was tried again"
+            # Hermes's own credential pool also benches the 402'd token (1 h), so prove the skip came
+            # from the plugin's wrapper (it runs before Hermes's own checks) via its log line.
+            agent_log = (home / "logs" / "agent.log").read_text(encoding="utf-8", errors="replace")
+            assert "fallback skip copilot, monthly allowance spent" in agent_log, "plugin wrapper did not skip"
+            print("C OK: copilot tried once, benched until", month.isoformat(), "and skipped afterwards")
+        print("E2E OK")
+        return 0
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+        shutil.rmtree(base, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

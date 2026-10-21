@@ -7,45 +7,58 @@ clone into `$HERMES_HOME/plugins/hermes-autoretry-limit/`.
 
 ```
 hermes-autoretry-limit/   (repo root == plugin dir)
-├── __init__.py            Hooks: registers transform_api_error_classification
-│                           (fail-fast verdict) + api_request_error (schedules
-│                           the resume), dedupes via state/ markers.
+├── __init__.py            Hooks + glue: transform_api_error_classification
+│                           (fail-fast verdict), api_request_error (record halt,
+│                           failover-or-wait decision, schedule the resume),
+│                           post_api_request (cancel a queued resume), the
+│                           Copilot monthly-skip wrapper, run_scheduled_resume.
 ├── limits.py              Provider knowledge: alias tables, per-provider
 │                            usage-window fetchers (incl. Z.AI quota API),
-│                            blocking-window selection, error-text signatures.
-├── schedule.py              Scheduling: writes the per-session watchdog
-│                            resume script (55-min hop chain) and calls
-│                            `hermes cron create`.
+│                            blocking-window selection, error-text signatures,
+│                            monthly providers (Copilot) and their reset.
+├── failover.py             Pure routing logic: routes from config.yaml
+│                            (primary + fallback_providers), failover vs wait.
+├── state.py                On-disk JSON: per-session resume markers and the
+│                            per-provider halt record (provider_halts.json).
+├── schedule.py              Scheduling: writes the thin per-session resume
+│                            script and calls `hermes cron create`.
 ├── plugin.yaml               Plugin manifest Hermes reads at discovery time.
 ├── tests/
 │   ├── conftest.py             Loads the repo root as `autoresume_plugin`.
 │   ├── test_limits.py          Unit tests: aliases, Z.AI payload parsing,
 │   │                             blocking-window selection, classify_halt.
-│   ├── test_hooks.py           Unit tests: both hook callbacks + dedupe.
-│   ├── test_schedule.py        Unit tests: cron argv, generated script.
-│   ├── hermes_integration_check.py  Real-Hermes classifier round-trip
-│   │                             (run with Hermes's venv python, not pytest).
-│   ├── probe_usage.py          Read-only live probe of all three usage APIs.
+│   ├── test_failover.py        Unit tests: route loading, failover/wait plan.
+│   ├── test_state.py           Unit tests: markers, provider halt records.
+│   ├── test_hooks.py           Unit tests: hooks, dedupe, run_scheduled_resume.
+│   ├── test_monthly.py         Unit tests: Copilot monthly-skip wrapper.
+│   ├── test_schedule.py        Unit tests: cron argv, job id, generated script.
+│   ├── hermes_integration_check.py  Real-Hermes classifier round-trip + wrapper
+│   │                             check (run with Hermes's venv python, not pytest).
+│   ├── e2e_failover.py         End-to-end run of the real `hermes` binary in a
+│   │                             throwaway HERMES_HOME against
+│   ├── fake_provider_server.py   this local fake provider.
+│   ├── probe_usage.py          Read-only live probe of the usage APIs.
 │   └── dryrun_schedule.py      Real `hermes cron create` dry-run + cleanup.
 ├── docs/                          This documentation set.
-└── state/                          Created at runtime for dedupe markers;
-                                     gitignored, not in the repo.
+└── state/                          Created at runtime for markers and halt
+                                     records; gitignored, not in the repo.
 ```
 
-Total: ~450 lines of plugin code across three files. Deliberately small — see
-`limitations.md` for what was left out on purpose.
+Deliberately small — see `limitations.md` for what was left out on purpose.
 
-## Why three files, not one
+## Why these files
 
-The split follows the plugin's three concerns:
+The split follows the plugin's concerns:
 
-- `__init__.py` — **hooks**: depends on Hermes's plugin-hook system
-  (`register_hook`) and stashes halts between the two hook callbacks.
-  Read-only, observation-side.
+- `__init__.py` — **hooks and glue**: depends on Hermes's plugin-hook system
+  (`register_hook`), stashes halts between the transform and observer
+  callbacks, and is the only module that imports its siblings.
 - `limits.py` — **provider knowledge**: the only file that knows about
-  Anthropic/Codex/Z.AI APIs. Depends on Hermes's account-usage helper and
-  (lazily) httpx. Pure-ish: everything except the fetchers is unit-testable
-  without network.
+  Anthropic/Codex/Z.AI/Copilot APIs and error texts. Depends on Hermes's
+  account-usage helper and (lazily) httpx. Pure-ish: everything except the
+  fetchers is unit-testable without network.
+- `failover.py` / `state.py` — **decision and memory**: pure functions over
+  the config dict and small JSON files; dependencies are passed in.
 - `schedule.py` — **scheduling**: depends only on the **`hermes cron
   create` CLI** and the filesystem (`$HERMES_HOME/scripts/`) — a write-side
   concern, and the only place this plugin has any side effect on your
@@ -117,23 +130,29 @@ itself:
 | `hermes_constants.get_hermes_home` | Hermes core | Resolving `$HERMES_HOME` correctly across platforms/profiles |
 | `hermes cron create` (subprocess) | Hermes CLI | Scheduling the one-shot resume job |
 | `hermes chat --resume` (subprocess, inside the generated script) | Hermes CLI | Actually resuming the session |
+| `hermes_cli.config.load_config` | Hermes core | Reading `model:` and `fallback_providers` (the failover routes) |
+| `agent.chat_completion_helpers._should_skip_fallback_candidate` (**private**, wrapped) | Hermes core | Making Hermes's fallback walk skip a Copilot whose monthly allowance is spent |
 
-Because everything routes through Hermes's own documented CLI and public
-helper functions — never private internals like `cron/jobs.py`'s
-functions directly — this plugin should keep working across normal Hermes
-upgrades without needing to track Hermes's internal refactors.
+Almost everything routes through Hermes's own documented CLI and public
+helper functions, so the plugin should survive normal Hermes upgrades. The
+one exception is the Copilot monthly-skip wrapper, which replaces a private
+function. It is fail-open: if Hermes renames the function, the plugin logs a
+warning and Copilot just gets one instant 402 per fallback walk.
+`tests/hermes_integration_check.py` asserts the wrapped function's signature,
+so re-run it after a Hermes upgrade.
 
 ## Plugin manifest (`plugin.yaml`)
 
 ```yaml
 name: hermes-autoretry-limit
-version: "0.2.0"
+version: "0.3.0"
 description: >
   ...
 author: "..."
 provides_hooks:
   - transform_api_error_classification
   - api_request_error
+  - post_api_request
 ```
 
 `provides_hooks` is what Hermes's plugin doctor
@@ -146,17 +165,20 @@ drifted out of sync with the code.
 The only persistent state this plugin creates is:
 
 - `state/<session_id>.json` — one marker per session with a resume
-  scheduled. Contents: `session_id`, `provider`, `source` (how the reset
-  time was found), `reset_at` (ISO 8601), `job_id` (the
-  Hermes cron job id), `scheduled_at`, `platform`. A marker only blocks
-  new scheduling while its `reset_at` is still in the future — once the
-  resume time has passed it is stale and the next halt reschedules. Safe
-  to delete by hand if you want to force a re-schedule.
+  scheduled (wait mode only). Contents: `session_id`, `provider`, `source`
+  (how the reset time was found), `mode`, `reset_at` / `fire_at` (ISO 8601),
+  `job_id` (the Hermes cron job id), `scheduled_at`, `platform`, and
+  `resumed_at` once a job resumed it. A marker only blocks new scheduling
+  while its `reset_at` is still in the future. It is deleted as soon as the
+  session makes a successful call again, which turns any queued resume job
+  into a no-op. Safe to delete by hand.
+- `state/provider_halts.json` — `{provider: epoch it reopens}` for every
+  recent halt. Expired entries are pruned. A Copilot entry lasts until the
+  1st of next month; delete it to lift the bench early.
 - `$HERMES_HOME/scripts/autoresume_<session_id>.py` — the generated
-  watchdog resume script Hermes's cron job actually executes. NOT safe to
-  delete while a usage window is still closed: each run re-schedules its
-  own next check (+55 min). Once the window has reopened and the session
-  resumed, it's dead weight and can be removed.
+  resume script Hermes's cron job executes. It only loads the plugin and
+  calls `run_scheduled_resume`. NOT safe to delete while a resume is
+  pending.
 
 Neither of these is tracked in git — `state/` is created on demand at
 runtime and gitignored, so a fresh clone contains no runtime state at all.

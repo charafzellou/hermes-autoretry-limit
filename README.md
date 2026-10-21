@@ -19,8 +19,10 @@ until the turn succeeds.
 
 ## Status
 
-Working, dog-fooded, but young. v0.2.0 adds multi-provider support (Anthropic,
-OpenAI Codex, Z.AI GLM Coding Plan) and the infinite-resume chain.
+Working, dog-fooded, but young. v0.2.0 added multi-provider support (Anthropic,
+OpenAI Codex, Z.AI GLM Coding Plan) and the infinite-resume chain. v0.3.0 adds
+GitHub Copilot, failover to the next provider with usage left before waiting,
+and a month-long Copilot bench once its allowance is spent.
 
 Built and tested on Windows against a
 current Hermes Agent install; not yet tested on macOS/Linux (should work
@@ -56,6 +58,29 @@ a **new** `hermes` process at reset time that resumes the session's
 saved conversation state (`hermes chat --resume <id>`). You'll
 see a new Hermes invocation happen on its own, picking up your
 conversation, not your original window unfreezing.
+
+## Provider failover (v0.3)
+
+When a subscription window closes, the plugin first lets Hermes switch the
+current turn to the next provider in your `fallback_providers` chain that
+still has usage. Only when every provider is exhausted does it schedule a
+resume, at the earliest moment ANY of them reopens.
+
+Configure the chain with `hermes fallback add` (order = try order), e.g.:
+
+    fallback_providers:
+      - {provider: openai-codex, model: <codex model>}
+      - {provider: zai,          model: <glm model>}
+      - {provider: copilot,      model: <copilot model>}
+
+Usage is read from each provider's usage API (Anthropic, Codex, Z.AI).
+Copilot is a monthly plan: it is tried while it has allowance, but once it
+reports `quota_exceeded` it is benched until the 1st of next month 00:00 UTC.
+Neither the plugin nor Hermes's fallback walk sends it a request until then.
+Bought extra premium requests? Delete the `"copilot"` entry from
+`state/provider_halts.json` in the plugin folder to lift the bench early.
+When the primary reopens, Hermes switches back to it at the start of the
+next turn.
 
 ## Quick start
 

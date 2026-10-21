@@ -22,6 +22,6 @@ spec = importlib.util.spec_from_file_location("p", root / "__init__.py",
 m = importlib.util.module_from_spec(spec)
 sys.modules["p"] = m
 spec.loader.exec_module(m)
-job = m.schedule_resume_job(session_id="dryrun_000", provider="zai",
+job = m.schedule_resume_job(session_id="dryrun_000",
                             resume_at=datetime.now(timezone.utc) + timedelta(hours=6))
 print("scheduled job:", job)

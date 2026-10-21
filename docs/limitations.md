@@ -3,7 +3,7 @@
 Things this plugin deliberately does not do, and known edge cases. Written
 plainly so nobody is surprised in production.
 
-## Supported providers (three, on purpose)
+## Supported providers
 
 Detection is keyed on an explicit alias table (`_PROVIDER_ALIASES` in
 `limits.py`) rather than "any provider's rate limit". Supported today:
@@ -14,6 +14,15 @@ Detection is keyed on an explicit alias table (`_PROVIDER_ALIASES` in
   usage API (via Hermes).
 - **Z.AI** — GLM Coding Plan (API keys; the pay-as-you-go route has no
   windows). Windows from `/api/monitor/usage/quota/limit`.
+- **GitHub Copilot** — monthly allowance, no usage API. A halt is
+  detected from the 402 `quota_exceeded` text and benched until the 1st of
+  next month 00:00 UTC — GitHub's reset. If your plan resets on a personal
+  billing date instead, Copilot stays benched until the calendar month rolls
+  over (lift it manually: delete `"copilot"` from
+  `state/provider_halts.json`). Hermes's fallback walk skips it via a wrapper
+  around Hermes's private `_should_skip_fallback_candidate`; if a Hermes
+  upgrade renames that function the plugin logs a warning and Copilot gets
+  one instant 402 per walk instead.
 
 Every other provider's rate limits are ignored on purpose: providers expose
 reset information differently (some not at all), and the "billing vs
@@ -80,13 +89,37 @@ self-heals rather than giving up. A failed *resume attempt* prints the
 exact manual-resume command (see `schedule.py`'s
 `_RESUME_SCRIPT_TEMPLATE`); it never silently swallows a failure.
 
-## No config surface
+## Configuration lives in Hermes's fallback_providers
 
-There's no config file, no environment variable knobs, no way to change
-the retry buffer (`RESUME_BUFFER_SECONDS`), the hop interval
-(`HOP_MINUTES`), or the exhaustion threshold (`EXHAUSTED_PERCENT`) without
-editing the source. They live at the top of `schedule.py` / `limits.py`
-on purpose — small, visible, tweakable constants.
+The plugin has no settings block of its own. Which backup providers to use,
+their models, and the order they are tried in all come from Hermes's native
+`fallback_providers` list in `config.yaml` (manage it with
+`hermes fallback add` / `list` / `remove`); the primary `model:` always comes
+first. With no chain configured, every halt simply waits for the halted
+provider to reopen, as in v0.2.
+
+There are also no environment variable knobs: the retry buffer
+(`RESUME_BUFFER_SECONDS`), the hop interval (`HOP_MINUTES`), and the
+exhaustion threshold (`EXHAUSTED_PERCENT`) can only be changed by editing
+the source. They live at the top of `schedule.py` / `limits.py` on purpose —
+small, visible, tweakable constants.
+
+## Failover is per provider, not per model
+
+A halt marks the whole provider as exhausted until it reopens. Other models
+on the halted provider are never treated as alternatives by the plugin: an
+exhausted "Opus week" does not make it count a Sonnet route on the same
+Anthropic account as usable. Hermes may still try such a route if it is in
+your chain, but the plugin's failover-or-wait decision ignores it.
+
+## Return-to-primary timing is Hermes's
+
+Switching back to the primary once its window reopens is done by Hermes
+itself, at the start of the next turn. Hermes's own cooldown (reset parsing,
+exponential backoff, credential-pool gate) decides when the primary is
+retried — the plugin's reset time does not feed it. So the switch back can
+come a few minutes early (one cheap failed call, then the chain again) or a
+bit later than the exact reset.
 
 ## Multiple sessions halted by the same account-wide limit
 

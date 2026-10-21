@@ -87,6 +87,39 @@ cosmetic: Hermes may print its billing-guidance text under our message.
 The accepted halt is also stashed in memory, keyed by provider, for the
 observer hook that fires milliseconds later.
 
+## 2b. Failover before waiting
+
+Example: primary anthropic, then `fallback_providers` = [openai-codex, zai, copilot].
+
+```
+Claude 429 (usage window)  -> transform: billing/fail-fast/should_fallback (unchanged)
+                           -> observer: record halt(anthropic, reset)
+                                        plan_after_halt: is codex|zai|copilot (routes AFTER anthropic) usable?
+                                          yes -> mode "failover": log, schedule NOTHING
+                                                 (Hermes switches the turn to that route right now)
+                                          no  -> mode "wait": ONE cron resume at
+                                                 min(reopen epoch of every route), min +120 s
+Codex then halts mid-turn  -> same thing, considering only routes after codex (zai, copilot)
+Any successful API call    -> post_api_request deletes state/<sid>.json, so a queued resume no-ops
+Cron fires                 -> run_scheduled_resume(sid):
+                                no marker / already resumed -> "obsolete"
+                                fired >120 s before marker fire_at -> "early" (superseded)
+                                no route usable -> schedule a +55 min re-check -> "hop"
+                                else -> `hermes chat --resume sid` (starts on the primary;
+                                        Hermes walks the chain to the open route) -> "resumed"
+Next turn, Claude reopened -> Hermes restore_primary_runtime switches back (native)
+```
+
+The plugin never switches providers itself: the fail-fast `billing` verdict
+already makes Hermes walk its own `fallback_providers` chain, and the plugin
+only decides whether a resume is needed. Every halt is recorded in
+`state/provider_halts.json`; a route counts as usable when it has no future
+reopen time recorded there and, for providers with a usage API, no exhausted
+window that applies to its model. Only routes AFTER the halted one count,
+because Hermes walks the chain forward within a turn. Copilot has no usage
+API, so it is usable unless it halted; a Copilot halt benches it until the
+1st of next month 00:00 UTC (see [`limitations.md`](limitations.md)).
+
 ## 3. Finding the real reset time: each provider's own usage API
 
 `limits.fetch_windows()` reads the windows for the canonical provider:

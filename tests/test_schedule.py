@@ -31,18 +31,22 @@ def test_no_interpreter_flag_when_unknown():
     assert "--interpreter" not in cmd
 
 
-def test_generated_script_compiles_and_hops(tmp_path, monkeypatch):
-    """The generated resume script must be valid Python and must re-schedule a
-    +55min check instead of resuming when the window is still closed."""
+def test_generated_script_compiles_and_delegates(tmp_path, monkeypatch):
+    """Valid Python (a template escaping bug only shows up as a cron crash), and
+    all logic is delegated to the plugin's run_scheduled_resume."""
     import ast
 
-    captured = {}
     monkeypatch.setattr(schedule, "_SCRIPTS_DIR", tmp_path)
-    written = schedule._write_resume_script("sess hop", "zai")
+    written = schedule._write_resume_script("sess hop")
     src = written.read_text(encoding="utf-8")
-    ast.parse(src)  # syntax check — a broken template crashes cron at fire time
-    assert "HOP_MINUTES = 55" in src
-    assert "PROVIDER = 'zai'" in src
-    assert "_schedule_next_hop" in src and '"hermes", "cron", "create"' in src
-    assert "--no-agent" in src and '"--resume"' in src
-    captured["path"] = written
+    ast.parse(src)
+    assert written.name == "autoresume_sesshop.py"
+    assert "SESSION_ID = 'sess hop'" in src
+    assert "run_scheduled_resume(SESSION_ID)" in src
+    assert "PLUGIN_DIR = " in src
+
+
+def test_parse_job_id():
+    out = "\x1b[32mCreated job: 65e6a4230593\x1b[0m\n  Name: x\n  Next run: 2026-10-21T02:17:52+00:00"
+    assert schedule.parse_job_id(out) == "65e6a4230593"
+    assert schedule.parse_job_id("Failed to create job: boom") is None

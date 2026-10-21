@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from autoresume_plugin import limits
 from autoresume_plugin.limits import Window
 
@@ -134,3 +136,45 @@ def test_classify_halt_fetch_exception_falls_back_to_text():
     halt = limits.classify_halt(provider="openai-codex", model="gpt-5", status_code=429,
                                 message="usage_limit_reached", now=NOW, fetch=boom)
     assert halt.source == "fallback"
+
+
+def test_normalize_provider_copilot_aliases():
+    for slug in ("copilot", "github-copilot", "github", "GitHub-Models"):
+        assert limits.normalize_provider(slug) == "copilot"
+
+
+def test_copilot_text_signatures():
+    assert limits.matches_usage_limit_text(
+        "copilot", '402 {"error":{"message":"You have no quota","code":"quota_exceeded"}}')
+    assert limits.matches_usage_limit_text("copilot", "free_quota_exceeded")
+    assert limits.matches_usage_limit_text("copilot", "overage_limit_reached")
+    assert limits.matches_usage_limit_text("copilot", "You've reached your monthly credit limit.")
+    assert not limits.matches_usage_limit_text("copilot", "429 Too Many Requests: secondary rate limit")
+
+
+def test_classify_halt_copilot_402_without_usage_api():
+    halt = limits.classify_halt(
+        provider="copilot", model="gpt-5", status_code=402,
+        message='Error code: 402 - {"error":{"message":"You have no quota","code":"quota_exceeded"}}',
+        now=NOW, fetch=_fetch([]))
+    assert halt == limits.Halt("copilot", limits.next_month_start_epoch(NOW), "monthly")
+
+
+def test_classify_halt_copilot_plain_throttle_is_not_benched():
+    assert limits.classify_halt(provider="copilot", model="gpt-5", status_code=429,
+                                message="429 Too Many Requests: secondary rate limit",
+                                now=NOW, fetch=_fetch([])) is None
+
+
+def _utc(*args):
+    return datetime(*args, tzinfo=timezone.utc).timestamp()
+
+
+def test_next_month_start_epoch():
+    assert limits.next_month_start_epoch(_utc(2026, 10, 21, 23, 30)) == _utc(2026, 11, 1)
+    assert limits.next_month_start_epoch(_utc(2026, 12, 31, 23, 59)) == _utc(2027, 1, 1)
+    assert limits.next_month_start_epoch(_utc(2026, 11, 1, 0, 0)) == _utc(2026, 12, 1)  # exactly at a reset
+
+
+def test_copilot_is_the_monthly_provider():
+    assert limits.MONTHLY_PROVIDERS == frozenset({"copilot"})

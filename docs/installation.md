@@ -85,15 +85,15 @@ Expected output:
 ```
 Plugin Doctor:
 <path>\hermes-autoretry-limit
-  manifest: hermes-autoretry-limit 0.2.0 (standalone)
+  manifest: hermes-autoretry-limit 0.3.0 (standalone)
   OK: runtime discovery, manifest parsing, import, and registration passed
-  registrations: 0 tool(s), 2 hook(s)
+  registrations: 0 tool(s), 3 hook(s)
 ```
 
 If you instead see a `WARN: registration adds hook '...' not listed in
 provides_hooks` — that means `plugin.yaml`'s `provides_hooks:` list and the
 `ctx.register_hook(...)` call in `__init__.py` have drifted apart. In the
-shipped version they match (`api_request_error` in both places); if you've
+shipped version they match (the same three hooks in both places); if you've
 edited the plugin, keep them in sync.
 
 ## Step 5 — Confirm the plugin appears as enabled
@@ -105,7 +105,7 @@ hermes plugins list --plain --no-bundled
 You should see a line like:
 
 ```
-enabled      user     0.2.0    hermes-autoretry-limit
+enabled      user     0.3.0    hermes-autoretry-limit
 ```
 
 ## Step 6 — Run the unit tests (optional but recommended)
@@ -115,7 +115,7 @@ cd hermes-autoretry-limit
 uvx pytest tests -q -p no:cacheprovider
 ```
 
-Expected output: `32 passed`. These tests don't touch the network or the
+Expected output: `76 passed`. These tests don't touch the network or the
 filesystem outside a temp directory — pure-function tests of the
 classification logic, the hook wiring, and the generated cron script.
 
@@ -124,11 +124,30 @@ provider accounts (read-only):
 
 ```bash
 "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/hermes_integration_check.py
-# expected: four case lines + INTEGRATION OK
+# expected: five case lines, a "copilot monthly bench" line, the routes
+# from your config.yaml (primary first), then INTEGRATION OK
 
 "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/probe_usage.py anthropic openai-codex zai
 # expected: each provider's usage windows and the blocking reset time
 ```
+
+## Configure the fallback chain (optional, recommended)
+
+To keep working on another subscription when one runs out, add your backup
+providers to Hermes's own `fallback_providers` chain. Run once per provider:
+
+```bash
+hermes fallback add
+```
+
+The order you add them in is the order Hermes tries them (the primary
+`model:` always comes first). Check the result with:
+
+```bash
+hermes fallback list
+```
+
+The plugin has no settings of its own; it reads this chain.
 
 ## Step 7 — Start using it
 
