@@ -1,13 +1,15 @@
-Run these in your own terminal (PowerShell or Windows Terminal), not through me. A gateway started from my shell gets killed when that shell exits, which is probably why yours died this morning: hermes cron status currently says no scheduler is running.
+Run these in your own terminal (PowerShell or Windows Terminal).
 
-1. Refresh the plugin. The code is already in place, since the repo is the installed plugin folder; this just confirms Hermes loads version 0.3.0:
+1. Refresh the plugin.
+    The code is already in place, since the repo is the installed plugin folder; this just confirms Hermes loads version 0.3.0:
 
        hermes plugins doctor hermes-autoretry-limit
        hermes plugins list --plain --no-bundled
 
    Expect manifest: hermes-autoretry-limit 0.3.0, 3 hook(s), and an enabled ... 0.3.0 line. Then exit any open Hermes chat sessions (including this one) and start new ones; plugins only load at session start. You can reopen this session afterwards with hermes --resume <session id>.
 
-2. Add the fallbacks. Run the command once per provider, in the order you want them tried, picking the provider and a model in the picker each time:
+2. Add the fallbacks.
+    Run the command once per provider, in the order you want them tried, picking the provider and a model in the picker each time:
 
        hermes fallback add      (choose OpenAI Codex, ChatGPT/Codex subscription)
        hermes fallback add      (choose Z.AI / GLM)
@@ -20,7 +22,8 @@ Run these in your own terminal (PowerShell or Windows Terminal), not through me.
 
    The routes block should list 4 lines (anthropic first), then INTEGRATION OK.
 
-3. Restart the gateway, which runs the scheduled resumes. It's already installed as a Windows login item but isn't running:
+3. Restart the gateway, which runs the scheduled resumes.
+    It's already installed as a Windows login item but isn't running:
 
        hermes gateway restart
        hermes gateway status
