@@ -1,6 +1,6 @@
 """Real-Hermes check. Run with Hermes's interpreter, NOT pytest:
 
-    "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/hermes_integration_check.py
+    <Hermes's Python> tests/hermes_integration_check.py
 
 Feeds synthetic provider errors through the INSTALLED Hermes error classifier with
 this plugin's transform hook wired in, and asserts Hermes would fail fast AND try
@@ -8,20 +8,13 @@ the fallback chain for usage-window halts, while a plain throttle keeps Hermes's
 normal retries. Then prints the provider routes the plugin reads from YOUR real
 config.yaml. No network: usage lookups are stubbed.
 """
-import importlib.util
-import os
-import sys
 import time
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(Path(os.environ["LOCALAPPDATA"]) / "hermes" / "hermes-agent"))
+from hermes_env import find_hermes, load_plugin
 
-_spec = importlib.util.spec_from_file_location(
-    "autoresume_plugin", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
-plugin = importlib.util.module_from_spec(_spec)
-sys.modules["autoresume_plugin"] = plugin
-_spec.loader.exec_module(plugin)
+find_hermes()
+plugin = load_plugin(Path(__file__).resolve().parent.parent)
 
 import hermes_cli.plugins as hermes_plugins  # noqa: E402
 from agent.error_classifier import RETRYABLE_CLIENT_REASONS, classify_api_error  # noqa: E402

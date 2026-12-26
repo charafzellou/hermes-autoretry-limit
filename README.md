@@ -49,7 +49,7 @@ interruption, and providers that count as open again as soon as a call succeeds.
 
 Built and tested on Windows against a
 current Hermes Agent install. The end-to-end test and the hourly resume job have
-also been run on macOS; Linux is untested (nothing in it is Windows-specific).
+also been run on macOS. On Linux, only the unit tests run (on GitHub).
 
 ## Retry behaviour
 

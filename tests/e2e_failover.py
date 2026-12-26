@@ -1,7 +1,7 @@
 """End-to-end failover check in a throwaway HERMES_HOME. No real provider, no real
 quota, your real ~/.hermes is never touched. Run with Hermes's interpreter:
 
-    "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/e2e_failover.py
+    <Hermes's Python> tests/e2e_failover.py
 
 A (failover): primary zai -> fake server answering 429/1308; fallback_providers = one
    fake OpenAI-compatible route answering E2E-OK. Expect: reply E2E-OK, zai hit
@@ -48,7 +48,10 @@ def make_home(base: Path, name: str, fallback_yaml: str) -> Path:
     (home / "config.yaml").write_text(
         f"model:\n  provider: zai\n  default: glm-4.6\n  base_url: http://127.0.0.1:{PORT}/zai/v4\n"
         f"  context_length: 128000\n{fallback_yaml}"
-        "plugins:\n  enabled:\n    - hermes-autoretry-limit\n", encoding="utf-8")
+        "plugins:\n  enabled:\n    - hermes-autoretry-limit\n"
+        # A new home otherwise downloads its default plugins in the background, and each one
+        # reloads all plugins: a hook that fires during a reload is lost, at random.
+        "security:\n  allow_lazy_installs: false\n", encoding="utf-8")
     seed_copilot_jwt(home)
     return home
 
@@ -125,30 +128,30 @@ def main() -> int:
 
         # --- C: Copilot monthly bench ------------------------------------------------
         home = make_home(base, "c", "fallback_providers:\n" + COPILOT_ROUTE + OK_ROUTE)
+        # Hermes ships Copilot as a plugin of its own. This download is the test's only network use.
+        added = hermes(home, "plugins", "install", "github-copilot", "--enable")
+        assert added.returncode == 0, "installing Hermes's github-copilot plugin failed:\n" + added.stderr[-2000:]
         start = len(log.read_text(encoding="utf-8").splitlines())
         out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
         posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
         print("C run 1 requests:", posts)
-        if not any(p.startswith("POST /copilot/") for p in posts):
-            print("C SKIPPED: Hermes would not bind the copilot route offline (token exchange?); "
-                  "rely on tests/hermes_integration_check.py for the bench")
-        else:
-            assert "E2E-OK" in out.stdout, out.stderr[-2000:]
-            halts = json.loads((home / "plugins" / "hermes-autoretry-limit" / "state" /
-                                "provider_halts.json").read_text(encoding="utf-8"))
-            month = datetime.fromtimestamp(halts["copilot"]["reopens"], tz=timezone.utc)
-            assert (month.day, month.hour, month.minute) == (1, 0, 0) and halts["copilot"]["reopens"] > time.time(), halts
-            start = len(log.read_text(encoding="utf-8").splitlines())
-            out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
-            posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
-            print("C run 2 requests:", posts)
-            assert "E2E-OK" in out.stdout, out.stderr[-2000:]
-            assert not any(p.startswith("POST /copilot/") for p in posts), "benched copilot was tried again"
-            # Hermes's own credential pool also benches the 402'd token (1 h), so prove the skip came
-            # from the plugin's wrapper (it runs before Hermes's own checks) via its log line.
-            agent_log = (home / "logs" / "agent.log").read_text(encoding="utf-8", errors="replace")
-            assert "fallback skip copilot, monthly allowance spent" in agent_log, "plugin wrapper did not skip"
-            print("C OK: copilot tried once, benched until", month.isoformat(), "and skipped afterwards")
+        assert any(p.startswith("POST /copilot/") for p in posts), "Hermes did not try the copilot route"
+        assert "E2E-OK" in out.stdout, out.stderr[-2000:]
+        halts = json.loads((home / "plugins" / "hermes-autoretry-limit" / "state" /
+                            "provider_halts.json").read_text(encoding="utf-8"))
+        month = datetime.fromtimestamp(halts["copilot"]["reopens"], tz=timezone.utc)
+        assert (month.day, month.hour, month.minute) == (1, 0, 0) and halts["copilot"]["reopens"] > time.time(), halts
+        start = len(log.read_text(encoding="utf-8").splitlines())
+        out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+        posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
+        print("C run 2 requests:", posts)
+        assert "E2E-OK" in out.stdout, out.stderr[-2000:]
+        assert not any(p.startswith("POST /copilot/") for p in posts), "benched copilot was tried again"
+        # Hermes's own credential pool also benches the 402'd token (1 h), so prove the skip came
+        # from the plugin's wrapper (it runs before Hermes's own checks) via its log line.
+        agent_log = (home / "logs" / "agent.log").read_text(encoding="utf-8", errors="replace")
+        assert "fallback skip copilot, monthly allowance spent" in agent_log, "plugin wrapper did not skip"
+        print("C OK: copilot tried once, benched until", month.isoformat(), "and skipped afterwards")
         # --- D: recovery on another credential of the halted provider -------------------
         home = make_home(base, "d", "")
         added = hermes(home, "auth", "add", "zai", "--type", "api-key", "--api-key", "e2e-second-account")

@@ -272,8 +272,7 @@ def on_pre_llm_call(*, session_id: Any = None, turn_id: Any = None, user_message
         marker = state.read_marker(_STATE_DIR, sid) if sid and turn_id else None
         prompt = (marker or {}).get("attempt_prompt")
         if prompt and prompt in str(user_message or ""):
-            marker["attempt_turn"] = str(turn_id)
-            state.write_marker(_STATE_DIR, sid, marker)
+            state.update_marker(_STATE_DIR, sid, marker.get("job_name"), {"attempt_turn": str(turn_id)})
     except Exception:
         logger.exception("hermes-autoretry-limit: recognising a resume attempt failed (fail-open)")
 
@@ -287,7 +286,8 @@ def on_post_api_request(*, session_id: Any = None, provider: Any = None, started
                         api_request_id: Any = None, turn_id: Any = None, **_kwargs: Any) -> None:
     """Observer: a successful call means the session is progressing again; drop its
     pending-resume marker so the queued job finds nothing to do and retires, unless the
-    call belongs to that job's own resume attempt, which may still fail. It also means the provider is open, whatever its halt record predicted."""
+    call belongs to that job's own resume attempt, which may still fail. It also means
+    the provider is open, whatever its halt record predicted."""
     try:
         _ensure_fallback_skip()  # covers walks after a successful-but-empty/truncated response
         sid = str(session_id or "").strip()
@@ -360,9 +360,11 @@ def _attempt_resume(session_id: str, job_name: str, marker: Dict[str, Any], now:
     attempt that never ended. The job retires only when nothing is left to retry."""
     attempt = int(marker.get("attempts") or 0) + 1
     prompt = _resume_prompt(marker, now, attempt=attempt)
-    marker.update(attempts=attempt, attempt_prompt=prompt, attempt_turn=None,
-                  attempt_started_at=datetime.fromtimestamp(now, tz=timezone.utc).isoformat())
-    state.write_marker(_STATE_DIR, session_id, marker)
+    if not state.update_marker(_STATE_DIR, session_id, job_name, {
+            "attempts": attempt, "attempt_prompt": prompt, "attempt_turn": None,
+            "attempt_started_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat()}):
+        _retire(job_name)
+        return "obsolete"  # the session moved on while this run was checking
     code = _launch_resume(session_id, prompt)
 
     marker = state.read_marker(_STATE_DIR, session_id)
@@ -373,18 +375,19 @@ def _attempt_resume(session_id: str, job_name: str, marker: Dict[str, Any], now:
     if code == 0 or attempt >= _MAX_RESUME_ATTEMPTS:
         if code != 0:
             _print_manual(session_id, f"attempt {attempt} of {_MAX_RESUME_ATTEMPTS} failed, giving up")
-        state.delete_marker(_STATE_DIR, session_id)
+        state.delete_marker(_STATE_DIR, session_id, job_name=job_name)
         _retire(job_name)
         return "resumed" if code == 0 else "resume_failed"
-    for key in ("attempt_started_at", "attempt_prompt", "attempt_turn"):
-        marker.pop(key, None)
-    state.write_marker(_STATE_DIR, session_id, marker)
+    if not state.update_marker(_STATE_DIR, session_id, job_name, {
+            "attempt_started_at": None, "attempt_prompt": None, "attempt_turn": None}):
+        _retire(job_name)
+        return "obsolete"
     _print_manual(session_id, f"attempt {attempt} of {_MAX_RESUME_ATTEMPTS} failed, trying again in "
                               "about an hour if a provider is usable")
     return "resume_failed"
 
 
-def _adopt_one_shot(session_id: str, marker: Dict[str, Any], now: float) -> str:
+def _adopt_one_shot(session_id: str, now: float) -> str:
     """An older version's one-shot job found everything closed: hand over to an hourly job."""
     next_check = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(hours=1)
     job = schedule_resume_job(session_id=session_id, resume_at=next_check)
@@ -392,10 +395,10 @@ def _adopt_one_shot(session_id: str, marker: Dict[str, Any], now: float) -> str:
         print(f"[hermes-autoretry-limit] next-check scheduling FAILED; resume manually with: "
               f"hermes --resume {session_id}")
         return "hop_failed"
-    marker.update(reset_at=next_check.isoformat(), fire_at=job.fire_at.isoformat(),
-                  job_id=job.job_id, job_name=job.name)
-    state.write_marker(_STATE_DIR, session_id, marker)
-    return "hop"
+    updated = state.update_marker(_STATE_DIR, session_id, None, {
+        "reset_at": next_check.isoformat(), "fire_at": job.fire_at.isoformat(),
+        "job_id": job.job_id, "job_name": job.name})
+    return "hop" if updated else "obsolete"  # the new job then finds no marker and retires
 
 
 def run_scheduled_resume(session_id: str, *, job_name: Optional[str] = None,
@@ -413,7 +416,7 @@ def run_scheduled_resume(session_id: str, *, job_name: Optional[str] = None,
         return "busy"  # an earlier attempt may still be running
     if int(marker.get("attempts") or 0) >= _MAX_RESUME_ATTEMPTS:  # the last one was killed
         _print_manual(session_id, f"all {_MAX_RESUME_ATTEMPTS} resume attempts were cut off or failed")
-        state.delete_marker(_STATE_DIR, session_id)
+        state.delete_marker(_STATE_DIR, session_id, job_name=job_name)
         _retire(job_name)
         return "gave_up"
     fire_at = _iso_epoch(marker.get("fire_at") or marker.get("reset_at"))
@@ -422,12 +425,13 @@ def run_scheduled_resume(session_id: str, *, job_name: Optional[str] = None,
     provider = str(marker.get("provider") or "")
     routes = _routes() or [failover.Route(provider, "", provider)]
     if failover.first_open_route(routes, lambda r: _route_reopen_epoch(r, now=now), now=now) is None:
-        return "hop" if job_name else _adopt_one_shot(session_id, marker, now)
+        return "hop" if job_name else _adopt_one_shot(session_id, now)
     if job_name:
         return _attempt_resume(session_id, job_name, marker, now)
     # An older version's one-shot job: one try, nothing left to retry with.
-    marker["resumed_at"] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
-    state.write_marker(_STATE_DIR, session_id, marker)
+    if not state.update_marker(_STATE_DIR, session_id, None, {
+            "resumed_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat()}):
+        return "obsolete"
     if _launch_resume(session_id, _resume_prompt(marker, now)) == 0:
         return "resumed"
     _print_manual(session_id, "resume failed")

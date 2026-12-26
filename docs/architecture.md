@@ -18,8 +18,8 @@ hermes-autoretry-limit/   (repo root == plugin dir)
 │                            monthly providers (Copilot) and their reset.
 ├── failover.py             Pure routing logic: routes from config.yaml
 │                            (primary + fallback_providers), failover vs wait.
-├── state.py                On-disk JSON: per-session resume markers and the
-│                            per-provider halt record (provider_halts.json).
+├── state.py                On-disk JSON shared by all Hermes processes: resume
+│                            markers and provider halts, changed under a lock.
 ├── schedule.py              Scheduling: writes the thin per-job resume
 │                            script, creates the hourly job and retires it.
 ├── plugin.yaml               Plugin manifest Hermes reads at discovery time.
@@ -28,7 +28,7 @@ hermes-autoretry-limit/   (repo root == plugin dir)
 │   ├── test_limits.py          Unit tests: aliases, Z.AI payload parsing,
 │   │                             blocking-window selection, classify_halt.
 │   ├── test_failover.py        Unit tests: route loading, failover/wait plan.
-│   ├── test_state.py           Unit tests: markers, provider halt records.
+│   ├── test_state.py           Unit tests: markers, halts, parallel processes.
 │   ├── test_hooks.py           Unit tests: hooks, dedupe, run_scheduled_resume.
 │   ├── test_monthly.py         Unit tests: Copilot monthly-skip wrapper.
 │   ├── test_schedule.py        Unit tests: cron argv, job id, generated script.
@@ -191,10 +191,15 @@ The only persistent state this plugin creates is:
   recorded, or is the same request retried (e.g. on another credential). A
   Copilot entry otherwise lasts until the 1st of next month; delete it to lift
   the bench early.
+- `state/.lock` — held for a moment by whichever process is changing one of these
+  files. Files are replaced in one step, so reading them needs no lock. The
+  system frees the lock if a process dies, and after 2 seconds of waiting a
+  change goes ahead without it. An existing marker is only changed by the job
+  it names, so a marker your own progress deleted never comes back.
 - `$HERMES_HOME/scripts/autoresume_<session_id>-<fire_epoch>-<random>.py` — the
   generated resume script, one per cron job. It only loads the plugin and
   calls `run_scheduled_resume`. NOT safe to delete while its job is
   active; not cleaned up automatically afterwards.
 
-Neither of these is tracked in git — `state/` is created on demand at
+None of these is tracked in git — `state/` is created on demand at
 runtime and gitignored, so a fresh clone contains no runtime state at all.

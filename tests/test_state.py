@@ -1,3 +1,13 @@
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
 from autoresume_plugin import state
 
 NOW = 1_800_000_000.0
@@ -76,3 +86,128 @@ def test_entries_from_older_versions(tmp_path):
     assert state.provider_halts(tmp_path, now=NOW) == {"zai": NOW + 100}
     assert _clear(tmp_path) is True
     assert state.provider_halts(tmp_path, now=NOW) == {}
+
+
+# --- several processes at once ------------------------------------------------------
+
+STATE_PY = Path(state.__file__)
+LOAD_STATE = f"""
+import importlib.util, sys, time
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("state", {str(STATE_PY)!r})
+state = importlib.util.module_from_spec(spec); spec.loader.exec_module(state)
+folder = Path(sys.argv[1])
+"""
+
+
+def _python(code, *args):
+    return subprocess.Popen([sys.executable, "-c", LOAD_STATE + code, *map(str, args)],
+                            stdout=subprocess.PIPE, text=True)
+
+
+def _leftovers(folder):
+    return [p.name for p in folder.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_parallel_processes_lose_no_halt_and_readers_see_whole_files(tmp_path):
+    writers = [_python("""
+state._LOCK_WAIT_SECONDS = 60  # a slow test machine must not turn into a lost update
+for i in range(20):
+    state.record_provider_halt(folder, f"p{sys.argv[2]}-{i}", time.time() + 3600)
+""", tmp_path, n) for n in range(6)]
+    path, reads = tmp_path / "provider_halts.json", 0
+    while any(w.poll() is None for w in writers):
+        if path.exists():
+            json.loads(state._retry_sharing(lambda: path.read_text(encoding="utf-8")))  # never partial
+            reads += 1
+    assert [w.wait() for w in writers] == [0] * 6 and reads
+    assert len(state.provider_halts(tmp_path)) == 120 and _leftovers(tmp_path) == []
+
+
+def test_lock_of_a_killed_process_is_released(tmp_path, caplog):
+    holder = _python("""
+with state._locked(folder):
+    print("locked", flush=True); time.sleep(60)
+""", tmp_path)
+    assert holder.stdout.readline().strip() == "locked"
+    holder.kill()
+    holder.wait()
+    state.write_marker(tmp_path, "s1", {"a": 1})
+    assert state.read_marker(tmp_path, "s1") == {"a": 1} and not caplog.records
+
+
+def test_long_held_lock_delays_but_never_blocks(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(state, "_LOCK_WAIT_SECONDS", 0.2)
+    with state._locked(tmp_path):
+        began = time.monotonic()
+        state.write_marker(tmp_path, "s1", {"a": 1})  # same process, other handle: still excluded
+        assert 0.2 <= time.monotonic() - began < 2
+    assert state.read_marker(tmp_path, "s1") == {"a": 1}
+    assert "still locked" in caplog.text
+
+
+def test_waiting_change_goes_ahead_once_the_lock_is_free(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(state, "_LOCK_WAIT_SECONDS", 30)
+    thread = threading.Thread(target=state.write_marker, args=(tmp_path, "s1", {"a": 1}))
+    with state._locked(tmp_path):
+        thread.start()
+        time.sleep(0.1)
+        assert state.read_marker(tmp_path, "s1") is None
+    thread.join(10)
+    assert state.read_marker(tmp_path, "s1") == {"a": 1} and not caplog.records
+
+
+def test_failed_write_keeps_the_old_file(tmp_path, monkeypatch):
+    state.write_marker(tmp_path, "s1", {"a": 1})
+
+    def broken(*_args):
+        raise OSError("disk")
+
+    monkeypatch.setattr(state.os, "replace", broken)
+    with pytest.raises(OSError):
+        state.write_marker(tmp_path, "s1", {"a": 2})
+    assert state.read_marker(tmp_path, "s1") == {"a": 1} and _leftovers(tmp_path) == []
+
+
+def test_file_in_use_on_windows_is_retried(tmp_path, monkeypatch):
+    monkeypatch.setattr(state, "_SHARING_RETRY_SECONDS", 5)
+    real, refusals = os.replace, [PermissionError(), PermissionError()]
+
+    def busy_twice(*args):
+        if refusals:
+            raise refusals.pop()
+        real(*args)
+
+    monkeypatch.setattr(state.os, "replace", busy_twice)
+    state.write_marker(tmp_path, "s1", {"a": 1})
+    assert state.read_marker(tmp_path, "s1") == {"a": 1} and refusals == []
+
+
+def test_only_markers_look_like_markers(tmp_path):
+    state.write_marker(tmp_path, "s1", {})
+    state.record_provider_halt(tmp_path, "zai", NOW + 100, now=NOW)
+    assert {p.name for p in tmp_path.glob("*.json")} == {"s1.json", "provider_halts.json"}
+
+
+# --- markers belong to one job --------------------------------------------------------
+
+
+def test_update_marker_changes_and_removes_keys(tmp_path):
+    state.write_marker(tmp_path, "s1", {"job_name": "j1", "keep": None, "old": 1})
+    updated = state.update_marker(tmp_path, "s1", "j1", {"new": 2, "old": None})
+    assert updated == state.read_marker(tmp_path, "s1") == {"job_name": "j1", "keep": None, "new": 2}
+
+
+def test_update_marker_leaves_deleted_and_taken_over_markers_alone(tmp_path):
+    assert state.update_marker(tmp_path, "s1", "j1", {"a": 1}) is None
+    assert state.read_marker(tmp_path, "s1") is None
+    state.write_marker(tmp_path, "s1", {"job_name": "j2"})
+    assert state.update_marker(tmp_path, "s1", "j1", {"a": 1}) is None
+    assert state.update_marker(tmp_path, "s1", None, {"a": 1}) is None  # an old one-shot job
+    assert state.read_marker(tmp_path, "s1") == {"job_name": "j2"}
+
+
+def test_delete_marker_of_another_job_is_refused(tmp_path):
+    state.write_marker(tmp_path, "s1", {"job_name": "j2"})
+    assert state.delete_marker(tmp_path, "s1", job_name="j1") is False
+    assert state.delete_marker(tmp_path, "s1", job_name="j2") is True

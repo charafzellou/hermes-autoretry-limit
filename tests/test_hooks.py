@@ -1,4 +1,3 @@
-import json
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -471,3 +470,36 @@ def test_old_one_shot_failure_is_not_retried(env, events, monkeypatch, capsys):
     _due_marker(job_name=None)
     assert _run(job_name=None) == "resume_failed" and _run(job_name=None) == "obsolete"
     assert "hermes --resume sess-1" in capsys.readouterr().out
+
+
+# --- the session moves on in the middle of a run ----------------------------------------
+
+
+@pytest.mark.parametrize("job_name", ["name-0", None])
+def test_user_continuing_during_the_check_prevents_the_launch(env, attempt, monkeypatch, job_name):
+    _due_marker(job_name=job_name)
+    real = plugin._resume_prompt
+
+    def progress_first(*args, **kwargs):
+        state.delete_marker(plugin._STATE_DIR, "sess-1")
+        return real(*args, **kwargs)
+
+    if job_name:
+        monkeypatch.setattr(plugin, "_resume_prompt", progress_first)
+    else:
+        monkeypatch.setattr(plugin.failover, "first_open_route",
+                            lambda *a, **k: state.delete_marker(plugin._STATE_DIR, "sess-1"))
+    assert _run(job_name=job_name) == "obsolete"
+    assert attempt.prompts == [] and _marker() is None
+
+
+def test_one_shot_handover_does_not_revive_a_deleted_marker(env, events, monkeypatch):
+    real = plugin.schedule_resume_job
+
+    def progress_meanwhile(**kwargs):
+        state.delete_marker(plugin._STATE_DIR, "sess-1")
+        return real(**kwargs)
+
+    monkeypatch.setattr(plugin, "schedule_resume_job", progress_meanwhile)
+    _due_marker(job_name=None)
+    assert _run(job_name=None) == "obsolete" and _marker() is None

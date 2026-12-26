@@ -173,6 +173,15 @@ Two consequences:
   bench. The next model without quota costs one failed call and benches Copilot
   again.
 
+## Hooks are lost while Hermes reloads plugins
+
+When a plugin is installed, enabled or updated, a running Hermes unloads all
+plugins and loads them again. A hook that fires during that moment never reaches
+this plugin. If it was a halt, no resume is scheduled for it. If it was a
+successful call, the next one cancels the resume and clears the halt record
+instead. This can also happen in the first seconds of a new Hermes home, while
+Hermes installs its default plugins.
+
 ## Windows-first testing
 
 Developed and verified end-to-end on Windows (including the real
@@ -180,7 +189,9 @@ Developed and verified end-to-end on Windows (including the real
 trip). Nothing in the code is Windows-specific — paths go through
 `pathlib.Path` and `hermes_constants.get_hermes_home()` rather than
 hardcoded separators. `tests/e2e_failover.py` and the hourly job's full cycle
-have also passed on macOS; Linux has not been verified. If you hit a platform-specific issue, please file it.
+have also passed on macOS. GitHub runs the unit tests on Windows, macOS and
+Linux, but they use a stand-in for Hermes: a full run with a real Hermes has not
+been done on Linux. If you hit a platform-specific issue, please file it.
 
 ## Doesn't detect halts retroactively
 

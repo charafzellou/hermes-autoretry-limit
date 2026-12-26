@@ -116,21 +116,29 @@ cd hermes-autoretry-limit
 uvx pytest tests -q -p no:cacheprovider
 ```
 
-Expected output: `76 passed`. These tests don't touch the network or the
+Every test should pass. GitHub also runs them on Windows, macOS and Linux for
+each push to `main` and each pull request. They don't touch the network or the
 filesystem outside a temp directory — pure-function tests of the
 classification logic, the hook wiring, and the generated cron script.
 
 Optionally, verify against the real Hermes classifier and your live
-provider accounts (read-only). These two scripts, and
-`tests/dryrun_schedule.py`, currently run on Windows only: they locate Hermes
-through `%LOCALAPPDATA%`.
+provider accounts (read-only). These scripts, `tests/dryrun_schedule.py` and
+`tests/e2e_failover.py` need the Python that Hermes itself runs on, and say so if
+they can't find Hermes. Two known locations:
 
 ```bash
-"$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/hermes_integration_check.py
+# Windows (git-bash)
+HERMES_PY="$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe"
+# macOS desktop app
+HERMES_PY="/Applications/Hermes Agent.app/Contents/Resources/agent-payload/venv/bin/python"
+```
+
+```bash
+"$HERMES_PY" tests/hermes_integration_check.py
 # expected: five case lines, a "copilot monthly bench" line, the routes
 # from your config.yaml (primary first), then INTEGRATION OK
 
-"$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/probe_usage.py anthropic openai-codex zai
+"$HERMES_PY" tests/probe_usage.py anthropic openai-codex zai
 # expected: each provider's usage windows and the blocking reset time
 ```
 

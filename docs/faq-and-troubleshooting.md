@@ -172,11 +172,12 @@ rm "$HERMES_HOME"/scripts/autoresume_test-session-123-*.py
 
 This exercises the real `hermes cron create` path without needing to
 actually exhaust your usage. It writes no marker, so if the job does fire it
-reports `obsolete` and resumes nothing. On Windows there is also a script for
-this; run it with Hermes's interpreter:
+reports `obsolete` and resumes nothing. There is also a script for this; run it
+with Hermes's own Python (`HERMES_PY` as set in
+[`installation.md`](installation.md), step 6):
 
 ```bash
-"$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/dryrun_schedule.py
+"$HERMES_PY" tests/dryrun_schedule.py
 ```
 
 (Or the manual `python -c` form above from inside the plugin directory.)

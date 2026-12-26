@@ -1,22 +1,17 @@
 """Read-only live probe: print each provider's usage windows and what the plugin
 would pick as the resume time. Run with Hermes's interpreter:
 
-    "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/probe_usage.py anthropic openai-codex zai
+    <Hermes's Python> tests/probe_usage.py anthropic openai-codex zai
 """
-import importlib.util
-import os
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(Path(os.environ["LOCALAPPDATA"]) / "hermes" / "hermes-agent"))
-_spec = importlib.util.spec_from_file_location(
-    "autoresume_plugin", ROOT / "__init__.py", submodule_search_locations=[str(ROOT)])
-plugin = importlib.util.module_from_spec(_spec)
-sys.modules["autoresume_plugin"] = plugin
-_spec.loader.exec_module(plugin)
+from hermes_env import find_hermes, load_plugin
+
+find_hermes()
+plugin = load_plugin(Path(__file__).resolve().parent.parent)
 
 
 def _fmt(epoch):
