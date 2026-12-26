@@ -15,4 +15,5 @@
 - [x] 3.1 Document the events and the setting in the four documentation files; verify the setting command as written
 - [x] 3.2 Set `notify` to `off` in the throwaway homes of `tests/e2e_failover.py`; verify that a run shows no notifications
 - [x] 3.3 Run the full test suite, `tests/e2e_failover.py` and `openspec validate --all --strict`; verify all three pass
-- [ ] 3.4 User check: one real notification on macOS and one on Windows appear and read well
+- [x] 3.4 A real notification is displayed on macOS (confirmed in the system log)
+- [ ] 3.5 A real notification is displayed on Windows. Not done: archived without it by the user's decision on 26 December 2026

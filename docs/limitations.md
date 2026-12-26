@@ -239,6 +239,8 @@ Hermes installs its default plugins.
   stand-in for Hermes.
 - **End-to-end test with a real Hermes** (`tests/e2e_failover.py`): last run on
   macOS. Earlier versions were developed and tested on Windows. Never on Linux.
+- **Desktop notifications:** displayed on macOS. On Windows, the tests build one with
+  the real PowerShell, but nobody has seen one appear yet. Not tried on Linux.
 - **Real providers:** the usage lookups. Every halt and resume in the tests uses a
   fake provider.
 
