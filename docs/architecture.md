@@ -11,7 +11,8 @@ hermes-autoretry-limit/   (repo root == plugin dir)
 │                           (fail-fast verdict), api_request_error (record halt,
 │                           failover-or-wait decision, schedule the resume),
 │                           pre_llm_call (recognise our own resume attempt),
-│                           post_api_request (cancel a queued resume), the
+│                           post_api_request (cancel a queued resume),
+│                           on_session_end (no fallback took over), the
 │                           Copilot monthly-skip wrapper, background retries of
 │                           failed scheduling, run_scheduled_resume.
 ├── limits.py              Provider knowledge: alias tables, per-provider
@@ -117,6 +118,9 @@ turn fails (429)
   ├─► a turn starts: pre_llm_call hook ──► on_pre_llm_call()
   │                                    └─► if it is our own resume attempt, note its turn id in the marker
   │
+  ├─► the turn ends: on_session_end hook ──► on_session_end()
+  │                                    └─► left to Hermes, but failed without an answer? ──► schedule after all
+  │
   └─► any later successful call: post_api_request hook ──► on_post_api_request()
                                        ├─► delete marker, unless the call is our own resume attempt's
                                        └─► clear the provider's halt record, if older than this call
@@ -178,6 +182,7 @@ provides_hooks:
   - api_request_error
   - pre_llm_call
   - post_api_request
+  - on_session_end
 ```
 
 `provides_hooks` is what Hermes's plugin doctor
@@ -200,6 +205,7 @@ The only persistent state this plugin creates is:
   session makes a successful call outside a resume attempt, or an attempt
   succeeds, which makes any queued resume job retire without resuming. Without a
   job yet, it has `unscheduled` and `tried_at` in place of the job fields.
+  `skip_routes` lists fallbacks that failed to take over; the job ignores them.
   `scheduler_missing` notes that no scheduler was running when the job was
   created. `hermes autoretry cancel` deletes it.
 - `state/provider_halts.json` — `{provider: {reopens, recorded, request}}` for

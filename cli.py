@@ -85,7 +85,7 @@ def _epoch(value: Any) -> Optional[float]:
         return None
 
 
-def _session_status(marker: Dict[str, Any], running: bool, now: float) -> Dict[str, Any]:
+def _session_status(marker: Dict[str, Any], running: bool, failed: List, now: float) -> Dict[str, Any]:
     first_check = _epoch(marker.get("fire_at"))
     next_check = first_check
     if first_check is not None and first_check <= now:
@@ -97,6 +97,7 @@ def _session_status(marker: Dict[str, Any], running: bool, now: float) -> Dict[s
         "session_id": marker["session_id"], "provider": marker.get("provider") or "unknown provider",
         "halted_at": _epoch(marker.get("scheduled_at")), "next_check": next_check,
         "attempts": marker.get("attempts") or 0,
+        "failed_fallbacks": [f"{provider}/{model}" for provider, model in failed],
         "scheduler_missing": bool(marker.get("scheduler_missing")),
         "state": "unscheduled" if marker.get("unscheduled") else "resuming" if running else
                  "waiting" if first_check is not None and first_check > now else "checking",
@@ -105,7 +106,7 @@ def _session_status(marker: Dict[str, Any], running: bool, now: float) -> Dict[s
 
 def gather_status(state: Any, state_dir: Path, *, now: float, busy_seconds: float) -> Dict[str, List]:
     """Everything ``status`` shows, as epochs. Reads files only: no lock, no network."""
-    sessions = [_session_status(m, state.attempt_running(m, busy_seconds, now=now), now)
+    sessions = [_session_status(m, state.attempt_running(m, busy_seconds, now=now), state.skipped_routes(m), now)
                 for m in state.waiting_markers(state_dir)]
     sessions.sort(key=lambda s: (s["next_check"] is None, s["next_check"] or 0, s["session_id"]))
     halts = state.provider_halts(state_dir, now=now)
@@ -124,6 +125,8 @@ def format_status(status: Dict[str, List], *, max_attempts: int) -> str:
                   f"    Halted:      {_local(s['halted_at'])} ({s['provider']})",
                   f"    Next check:  {_local(s['next_check'])}",
                   f"    Attempts:    {s['attempts']} of {max_attempts}"]
+        if s["failed_fallbacks"]:
+            lines.append(f"    Not used:    {', '.join(s['failed_fallbacks'])} (did not work when the session stopped)")
         if s["state"] == "unscheduled":
             lines += ["    Problem:     its cron job could not be created. The plugin tries again every",
                       "                 5 minutes while Hermes runs. To resume it yourself now:",

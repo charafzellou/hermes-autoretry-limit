@@ -93,6 +93,14 @@ def plan_after_halt(halted_key: str, halted_reopen_epoch: float, routes: List[Ro
     return Plan("wait", max(earliest, now + min_delay), None)
 
 
+def usable_after(halted_key: str, routes: List[Route], reopen: ReopenFn, *, now: float) -> List[Route]:
+    """The routes ``plan_after_halt`` leaves the turn to: usable, after the halted one, on
+    other providers."""
+    keys = [r.key for r in routes]
+    start = keys.index(halted_key) + 1 if halted_key in keys else 0
+    return [r for r in routes[start:] if r.key != halted_key and _usable(reopen(r), now)]
+
+
 def first_open_route(routes: List[Route], reopen: ReopenFn, *, now: float) -> Optional[Route]:
     for route in routes:
         if _usable(reopen(route), now):

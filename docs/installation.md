@@ -88,13 +88,13 @@ Plugin Doctor:
 <path>\hermes-autoretry-limit
   manifest: hermes-autoretry-limit <version> (standalone)
   OK: runtime discovery, manifest parsing, import, and registration passed
-  registrations: 0 tool(s), 4 hook(s)
+  registrations: 0 tool(s), 5 hook(s)
 ```
 
 If you instead see a `WARN: registration adds hook '...' not listed in
 provides_hooks` — that means `plugin.yaml`'s `provides_hooks:` list and the
 `ctx.register_hook(...)` call in `__init__.py` have drifted apart. In the
-shipped version they match (the same four hooks in both places); if you've
+shipped version they match (the same five hooks in both places); if you've
 edited the plugin, keep them in sync.
 
 ## Step 5 — Confirm the plugin appears as enabled
@@ -162,7 +162,8 @@ hermes fallback list
 ```
 
 The plugin reads this chain; there is no second list to maintain. Try each
-provider once in Hermes: the plugin can't tell that a fallback isn't set up (see
+provider once in Hermes: the plugin only notices that a fallback doesn't work when
+it is needed (see
 [`limitations.md`](limitations.md)).
 
 ## Step 7 — Start using it

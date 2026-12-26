@@ -24,7 +24,7 @@ import secrets
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 try:
     import fcntl
@@ -139,6 +139,13 @@ def waiting_markers(state_dir: Path) -> List[Dict[str, Any]]:
     markers = (_read_json(path) for path in Path(state_dir).glob("*.json"))
     return [m for m in markers
             if isinstance(m, dict) and isinstance(m.get("session_id"), str) and not m.get("resumed_at")]
+
+
+def skipped_routes(marker: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """(provider key, model) of the fallbacks that failed to take over at the halt."""
+    routes = marker.get("skip_routes")
+    return [(str(r[0]), str(r[1])) for r in (routes if isinstance(routes, list) else [])
+            if isinstance(r, list) and len(r) == 2]
 
 
 def attempt_running(marker: Dict[str, Any], busy_seconds: float, *, now: Optional[float] = None) -> bool:

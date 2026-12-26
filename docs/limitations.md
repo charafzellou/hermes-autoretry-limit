@@ -164,16 +164,18 @@ There are no environment variable knobs: the retry buffer
 only be changed by editing the source. They live at the top of `schedule.py` /
 `limits.py` on purpose — small, visible, tweakable constants.
 
-## A fallback that isn't set up counts as usable
+## A fallback that doesn't work is only noticed when it is needed
 
 The plugin knows whether a fallback has usage left, not whether Hermes can use it.
-If one is listed in `fallback_providers` but has no login or its Hermes plugin is
-missing, the plugin leaves the turn to it and schedules nothing. Hermes then can't
-switch, and the session stays stopped without a resume or a notification. Hermes's
-log says `Fallback to <provider> failed: provider not configured`.
+If one isn't set up in Hermes, or rejects the login, the turn fails first. Then the
+plugin schedules a resume for the provider that hit its limit, and the notification
+and `hermes autoretry status` name the fallback.
 
-Until this is fixed, try each fallback once after adding it, for example with
-`hermes chat --provider <provider> -m <model> -q "Say OK" --oneshot`.
+- That fallback is ignored until the session has resumed, even if you repair it
+  meanwhile or it only had a brief outage. You can continue the session yourself at
+  any time.
+- To find out beforehand, try each fallback once after adding it:
+  `hermes chat --provider <provider> -m <model> -q "Say OK" --oneshot`.
 
 ## Failover is per provider, not per model
 

@@ -36,11 +36,14 @@ A third hook, `post_api_request` (Observer), fires after a successful call. The
 plugin uses it to cancel a pending resume once the session is progressing again,
 and to clear the halt record of the provider that answered. A fourth,
 `pre_llm_call` (Observer here: the plugin returns nothing), fires when a turn
-starts. The plugin uses it to recognise the turn of its own resume attempt.
+starts. The plugin uses it to recognise the turn of its own resume attempt. A
+fifth, `on_session_end` (Observer), fires when a turn ends, despite its name. The
+plugin uses it to notice that no fallback took over.
 
-`hermes-autoretry-limit` registers against all four:
+`hermes-autoretry-limit` registers against all five:
 `on_transform_api_error_classification()`, `on_api_request_error()`,
-`on_pre_llm_call()` and `on_post_api_request()` in `__init__.py`.
+`on_pre_llm_call()`, `on_post_api_request()` and `on_session_end()` in
+`__init__.py`.
 
 ## 2. Decision: is this actually a usage-window halt?
 
@@ -112,6 +115,8 @@ Claude 429 (usage window)  -> transform: billing/fail-fast/should_fallback (unch
                                                  min(reopen epoch of every route), min +120 s
                                                  (none if that is beyond max_wait_hours)
 Codex then halts mid-turn  -> same thing, considering only routes after codex (zai, copilot)
+Turn failed after all      -> on_session_end: no fallback answered -> mode "wait", and the job
+                              ignores the fallbacks that failed (marker: skip_routes)
 Any successful API call    -> post_api_request deletes state/<sid>.json, so a queued job just retires,
                               and clears that provider's halt record if the record is older
                               (calls made by the job's own resume attempt keep the marker)
@@ -347,6 +352,7 @@ marker still names is never removed.
  on_api_request_error (observer)
    record halt: state/provider_halts.json
    usable route after the halted one?  ── yes ──► Hermes switches to it, nothing scheduled
+              │                                   (turn fails anyway: continue below)
               │ no
               ▼
    resume already pending?  ── yes ──► no-op

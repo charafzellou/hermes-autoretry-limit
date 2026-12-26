@@ -32,7 +32,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 try:
     from . import cli, failover, limits, notify, state
@@ -97,6 +97,9 @@ _EXPIRY_SLACK_SECONDS = 2 * 3600
 # Head start of a resumed session over the next one: enough to show whether the window is
 # really open. Leaves 12 different minutes in an hour.
 _RESUME_GAP_MINUTES = 5
+# Halts left to Hermes's fallback chain, by session, until a call succeeds or the turn ends.
+# In memory: all of that happens in one process.
+_LEFT_TO_HERMES: Dict[str, "_LeftToHermes"] = {}
 # Retired jobs are kept this long, for their saved output, then removed a few at a time.
 _KEEP_RETIRED_SECONDS = 7 * 24 * 3600
 _MAX_REMOVALS = 10
@@ -152,9 +155,12 @@ def _announce(what: str, body: str, *, background: bool = False) -> None:
         logger.exception("hermes-autoretry-limit: notifying failed (fail-open)")
 
 
-def _announce_waiting(session_id: str, provider: str, job: Any) -> None:
-    body = (f"{provider} hit its usage limit. Session {session_id[:14]} resumes automatically "
-            f"around {_local_time(job.fire_at.timestamp())}.")
+def _announce_waiting(marker: Dict[str, Any], job: Any) -> None:
+    body = (f"{marker.get('provider') or 'A provider'} hit its usage limit. Session "
+            f"{marker['session_id'][:14]} resumes automatically around {_local_time(job.fire_at.timestamp())}.")
+    broken = dict.fromkeys(key for key, _model in state.skipped_routes(marker))
+    if broken:
+        body += f" Fallbacks that did not work: {', '.join(broken)}. Check their setup in Hermes."
     if job.scheduler_missing:
         body += " Hermes's scheduler is not running: start it with hermes gateway install."
     _announce("session waiting", body, background=True)
@@ -291,9 +297,16 @@ def on_transform_api_error_classification(
         return None
 
 
+class _LeftToHermes(NamedTuple):
+    turn_id: Any
+    halt: Any
+    routes: List["failover.Route"]  # counted as usable when the turn was left to them
+    platform: Any
+
+
 def on_api_request_error(
     *, provider: Any = None, session_id: Any = None, reason: Any = None,
-    platform: Any = None, api_request_id: Any = None, **_kwargs: Any,
+    platform: Any = None, api_request_id: Any = None, turn_id: Any = None, **_kwargs: Any,
 ) -> None:
     """Observer: record the halt; schedule a resume only if no route can carry on."""
     _recover_unscheduled()
@@ -312,55 +325,107 @@ def on_api_request_error(
         if not sid:
             logger.warning("hermes-autoretry-limit: no session_id on failure payload, cannot schedule resume")
             return
-        plan = failover.plan_after_halt(
-            halt.provider, halt.resume_epoch, _routes(),
-            lambda route: _route_reopen_epoch(route, now=now),
-            now=now, min_delay=limits.MIN_RESUME_DELAY_SECONDS)
+        routes = _routes()
+        left = _LEFT_TO_HERMES.pop(sid, None)
+        # Hermes walks the chain forward, so what it passed on the way here did not take over.
+        before = next((routes[:n] for n, r in enumerate(routes) if r.key == halt.provider), [])
+        passed = [r for r in left.routes if r in before] if left and left.turn_id == turn_id else []
+        plan = _plan(halt, routes, passed, now=now)
         if plan.mode == "failover":
+            usable = failover.usable_after(halt.provider, routes, lambda r: _route_reopen_epoch(r, now=now), now=now)
+            _LEFT_TO_HERMES[sid] = _LeftToHermes(turn_id, halt, passed + usable, platform)
             logger.info("hermes-autoretry-limit: %s halted; %s/%s has usage left, Hermes's fallback "
                         "chain switches to it (no resume scheduled)",
                         halt.provider, plan.next_route.provider, plan.next_route.model)
             return
-        if _resume_still_pending(state.read_marker(_STATE_DIR, sid), now):
-            logger.debug("hermes-autoretry-limit: resume already pending for session %s", sid)
-            return
-        resume_at = datetime.fromtimestamp(plan.resume_epoch, tz=timezone.utc)
-        max_wait = _max_wait_seconds()
-        if max_wait is not None and plan.resume_epoch - now > max_wait:
-            logger.warning("hermes-autoretry-limit: session %s is not resumed automatically: the first "
-                           "provider reopens at %s, beyond the maximum wait of %g hours (setting "
-                           "max_wait_hours). Resume it manually with: hermes --resume %s",
-                           sid, resume_at.isoformat(timespec="minutes"), max_wait / 3600, sid)
-            _announce_stopped(sid, f"{halt.provider} hit its usage limit until {_local_time(plan.resume_epoch)}, "
-                                   f"longer than the maximum wait of {max_wait / 3600:g} hours.", background=True)
-            return
-        job = _schedule_spaced(session_id=sid, resume_at=resume_at)
-        marker = {
-            "session_id": sid, "provider": halt.provider, "source": halt.source, "mode": plan.mode,
-            "reset_at": resume_at.isoformat(),
-            "scheduled_at": datetime.now(timezone.utc).isoformat(),
-            "platform": platform,
-        }
-        if not job:  # already logged
-            told = (state.read_marker(_STATE_DIR, sid) or {}).get("unscheduled")
-            if state.write_marker(_STATE_DIR, sid, {**marker, "unscheduled": True, "tried_at": time.time()},
-                                  only_if=_has_no_job):
-                logger.warning("hermes-autoretry-limit: session %s has no resume job yet; trying again "
-                               "every 5 minutes. To resume it manually: hermes --resume %s", sid, sid)
-                _recover_unscheduled(now_failed=True)
-                if not told:
-                    _announce("resume not scheduled yet",
-                              f"{halt.provider} hit its usage limit, and the automatic resume could not be "
-                              "scheduled. The plugin tries again every 5 minutes. To resume it yourself: "
-                              f"hermes --resume {sid}", background=True)
-            return
-        state.write_marker(_STATE_DIR, sid, {**marker, **_job_fields(job)})
-        _announce_waiting(sid, halt.provider, job)
-        logger.info("hermes-autoretry-limit: every provider route exhausted (%s halted, %s); resume of "
-                    "session %s scheduled at %s (job %s)",
-                    halt.provider, halt.source, sid, job.fire_at.isoformat(), job.job_id)
+        _wait_for_reopening(sid, halt, plan, _still_usable(passed, now=now), platform=platform, now=now)
     except Exception:
         logger.exception("hermes-autoretry-limit: on_api_request_error failed (fail-open)")
+
+
+def on_session_end(*, session_id: Any = None, turn_id: Any = None, failed: Any = None,
+                   interrupted: Any = None, **_kwargs: Any) -> None:
+    """Observer, at the end of every turn: a halt was left to Hermes's fallback chain, but
+    the turn failed without an answer. No fallback took over, for whatever reason (not set
+    up, login revoked, ...), so wait for a provider that hit its limit after all."""
+    try:
+        sid = str(session_id or "").strip()
+        left = _LEFT_TO_HERMES.pop(sid, None)
+        if not left or left.turn_id != turn_id or not failed or interrupted:
+            return
+        now = time.time()
+        broken = _still_usable(left.routes, now=now)
+        logger.warning("hermes-autoretry-limit: %s halted and no fallback took over (did not work: %s); "
+                       "scheduling a resume", left.halt.provider,
+                       ", ".join(f"{r.provider}/{r.model}" for r in broken) or "none")
+        plan = _plan(left.halt, _routes(), broken, now=now)
+        if plan.mode == "failover":  # a route opened just now, too late for this turn
+            plan = failover.Plan("wait", now + limits.MIN_RESUME_DELAY_SECONDS, None)
+        _wait_for_reopening(sid, left.halt, plan, broken, platform=left.platform, now=now)
+    except Exception:
+        logger.exception("hermes-autoretry-limit: on_session_end failed (fail-open)")
+
+
+def _plan(halt: Any, routes: List["failover.Route"], broken: List["failover.Route"], *,
+          now: float) -> "failover.Plan":
+    """What to do after ``halt``. ``broken`` routes that seem usable count as closed for good."""
+    def reopen(route: "failover.Route") -> Optional[float]:
+        epoch = _route_reopen_epoch(route, now=now)
+        return math.inf if route in broken and (epoch or 0) <= now else epoch
+
+    return failover.plan_after_halt(halt.provider, halt.resume_epoch, routes, reopen,
+                                    now=now, min_delay=limits.MIN_RESUME_DELAY_SECONDS)
+
+
+def _still_usable(routes: List["failover.Route"], *, now: float) -> List["failover.Route"]:
+    """Without those that have hit a limit meanwhile: they reopen, so they are not broken."""
+    return [r for r in routes if (_route_reopen_epoch(r, now=now) or 0) <= now]
+
+
+def _wait_for_reopening(sid: str, halt: Any, plan: "failover.Plan", broken: List["failover.Route"], *,
+                        platform: Any, now: float) -> None:
+    """Schedule the session's resume, unless one is pending or it is too far away."""
+    if _resume_still_pending(state.read_marker(_STATE_DIR, sid), now):
+        logger.debug("hermes-autoretry-limit: resume already pending for session %s", sid)
+        return
+    resume_at = datetime.fromtimestamp(plan.resume_epoch, tz=timezone.utc)
+    max_wait = _max_wait_seconds()
+    if max_wait is not None and plan.resume_epoch - now > max_wait:
+        logger.warning("hermes-autoretry-limit: session %s is not resumed automatically: the first "
+                       "provider reopens at %s, beyond the maximum wait of %g hours (setting "
+                       "max_wait_hours). Resume it manually with: hermes --resume %s",
+                       sid, resume_at.isoformat(timespec="minutes"), max_wait / 3600, sid)
+        _announce_stopped(sid, f"{halt.provider} hit its usage limit until {_local_time(plan.resume_epoch)}, "
+                               f"longer than the maximum wait of {max_wait / 3600:g} hours.", background=True)
+        return
+    job = _schedule_spaced(session_id=sid, resume_at=resume_at)
+    marker = {
+        "session_id": sid, "provider": halt.provider, "source": halt.source, "mode": plan.mode,
+        "reset_at": resume_at.isoformat(),
+        "scheduled_at": datetime.now(timezone.utc).isoformat(),
+        "platform": platform,
+    }
+    if broken:
+        marker["skip_routes"] = [[r.key, r.model] for r in broken]
+    if not job:  # already logged
+        told = (state.read_marker(_STATE_DIR, sid) or {}).get("unscheduled")
+        if state.write_marker(_STATE_DIR, sid, {**marker, "unscheduled": True, "tried_at": time.time()},
+                              only_if=_has_no_job):
+            logger.warning("hermes-autoretry-limit: session %s has no resume job yet; trying again "
+                           "every 5 minutes. To resume it manually: hermes --resume %s", sid, sid)
+            _recover_unscheduled(now_failed=True)
+            if not told:
+                _announce("resume not scheduled yet",
+                          f"{halt.provider} hit its usage limit, and the automatic resume could not be "
+                          "scheduled. The plugin tries again every 5 minutes. To resume it yourself: "
+                          f"hermes --resume {sid}", background=True)
+        return
+    marker.update(_job_fields(job))
+    state.write_marker(_STATE_DIR, sid, marker)
+    _announce_waiting(marker, job)
+    logger.info("hermes-autoretry-limit: every provider route exhausted (%s halted, %s); resume of "
+                "session %s scheduled at %s (job %s)",
+                halt.provider, halt.source, sid, job.fire_at.isoformat(), job.job_id)
 
 
 def _schedule_spaced(*, session_id: str, resume_at: datetime) -> Any:
@@ -441,7 +506,7 @@ def _schedule_unscheduled(session_ids: List[str]) -> None:
                                   only_if=lambda current: current == claim):
                 logger.info("hermes-autoretry-limit: resume of session %s now scheduled at %s (job %s)",
                             sid, job.fire_at.isoformat(), job.job_id)
-                _announce_waiting(sid, str(claim.get("provider") or "A provider"), job)
+                _announce_waiting(marker, job)
             # Otherwise the session moved on meanwhile. The new job finds no marker and retires.
         except Exception:
             logger.exception("hermes-autoretry-limit: scheduling session %s again failed", sid)
@@ -476,6 +541,7 @@ def on_post_api_request(*, session_id: Any = None, provider: Any = None, started
     try:
         _ensure_fallback_skip()  # covers walks after a successful-but-empty/truncated response
         sid = str(session_id or "").strip()
+        _LEFT_TO_HERMES.pop(sid, None)  # somebody took over
         if sid and not _is_own_attempt(sid, turn_id) and state.delete_marker(_STATE_DIR, sid):
             logger.info("hermes-autoretry-limit: session %s progressing again (via %s); "
                         "queued resume cancelled", sid, provider)
@@ -658,7 +724,8 @@ def _run_job(session_id: str, job_name: Optional[str], now: float) -> str:
     if fire_at is not None and now < fire_at - _EARLY_SLACK_SECONDS:
         return "early"  # an hourly run before the reset
     provider = str(marker.get("provider") or "")
-    routes = _routes() or [failover.Route(provider, "", provider)]
+    skipped = state.skipped_routes(marker)
+    routes = [r for r in _routes() if (r.key, r.model) not in skipped] or [failover.Route(provider, "", provider)]
     if failover.first_open_route(routes, lambda r: _route_reopen_epoch(r, now=now), now=now) is None:
         return "hop" if job_name else _adopt_one_shot(session_id, now)
     if job_name:
@@ -680,6 +747,7 @@ def register(ctx) -> None:
     ctx.register_hook("api_request_error", on_api_request_error)
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_api_request", on_post_api_request)
+    ctx.register_hook("on_session_end", on_session_end)
     ctx.register_cli_command(
         name="autoretry", help="Manage sessions waiting to resume after a usage limit",
         setup_fn=cli.setup,

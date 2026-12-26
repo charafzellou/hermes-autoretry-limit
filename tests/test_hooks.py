@@ -23,6 +23,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(plugin, "_RETRY_THREAD", None)
     monkeypatch.setattr(plugin, "_retry_loop", lambda: None)  # no real background work in tests
     plugin._PENDING.clear()
+    plugin._LEFT_TO_HERMES.clear()
 
     def fake_schedule(*, session_id, resume_at, fire_at):
         scheduled.append((session_id, resume_at))
@@ -41,12 +42,13 @@ def env(tmp_path, monkeypatch):
     return {"scheduled": scheduled, "windows": windows, "config": config, "notes": notes}
 
 
-def _halt_turn(session_id="sess-1", provider="openai-codex"):
+def _halt_turn(session_id="sess-1", provider="openai-codex", turn_id="t1"):
     """Simulate Hermes for one failed attempt: classifier transform, then observer."""
     verdict = plugin.on_transform_api_error_classification(
         provider=provider, model="gpt-5", status_code=429, error_message="usage_limit_reached")
     plugin.on_api_request_error(provider=provider, session_id=session_id,
-                                reason=(verdict or {}).get("reason", "rate_limit"), platform="cli")
+                                reason=(verdict or {}).get("reason", "rate_limit"), platform="cli",
+                                turn_id=turn_id)
     return verdict
 
 
@@ -163,7 +165,7 @@ def test_register_registers_hooks():
 
     plugin.register(Ctx())
     assert seen == ["transform_api_error_classification", "api_request_error", "pre_llm_call",
-                    "post_api_request", "autoretry"]
+                    "post_api_request", "on_session_end", "autoretry"]
 
 
 def test_successful_call_clears_pending_resume(env):
@@ -1045,3 +1047,138 @@ def test_broken_cleanup_leaves_the_outcome_alone(cleanup, attempt, monkeypatch, 
 
 def test_old_one_shots_are_never_recorded(cleanup, events):
     assert _run(job_name=None) == "obsolete" and None not in _recorded() and "None" not in _recorded()
+
+
+# --- fallbacks that do not take over ----------------------------------------------------
+
+COPILOT, CUSTOM = {"provider": "copilot", "model": "gpt-5"}, {"provider": "custom", "model": "m"}
+ZAI = {"provider": "zai", "model": "glm-4.6"}
+
+
+def _end_turn(sid="sess-1", turn_id="t1", failed=True, interrupted=False):
+    plugin.on_session_end(session_id=sid, turn_id=turn_id, failed=failed, interrupted=interrupted, completed=not failed)
+
+
+def _reopens_at_halted_provider(env):
+    (_, resume_at), = env["scheduled"]
+    return abs(resume_at.timestamp() - env["windows"]["openai-codex"][0].reset_epoch) < 1
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+def test_failed_switch_schedules_a_resume(env, rejected):
+    env["config"]["fallback_providers"] = [COPILOT]
+    _halt_turn()
+    assert env["scheduled"] == [] and _marker() is None  # left to Hermes
+    if rejected:  # it was reached, but answered 401
+        plugin.on_api_request_error(provider="copilot", session_id="sess-1", reason="auth", turn_id="t1")
+    _end_turn()
+    assert _reopens_at_halted_provider(env)
+    assert _marker()["skip_routes"] == [["copilot", "gpt-5"]] and _marker()["platform"] == "cli"
+    what, body, background = _note(env)
+    assert what == "session waiting" and "did not work: copilot." in body and background
+
+
+def test_no_resume_if_a_fallback_answers(env):
+    env["config"]["fallback_providers"] = [COPILOT, CUSTOM]
+    _halt_turn()
+    plugin.on_post_api_request(session_id="sess-1", provider="custom", turn_id="t1")
+    _end_turn(failed=True)  # fails later, for another reason
+    assert env["scheduled"] == [] and env["notes"] == [] and plugin._LEFT_TO_HERMES == {}
+
+
+@pytest.mark.parametrize("end", [{"failed": False}, {"interrupted": True}, {"turn_id": "t2"}, {"sid": "other"}])
+def test_no_resume_for_other_ends(env, end):
+    env["config"]["fallback_providers"] = [COPILOT]
+    _halt_turn()
+    _end_turn(**end)
+    assert env["scheduled"] == []
+
+
+def test_turn_without_a_halt_is_ignored(env):
+    _end_turn()
+    assert env["scheduled"] == []
+
+
+def test_already_scheduled_halt_is_not_scheduled_twice(env):
+    _halt_turn()
+    _end_turn()
+    assert len(env["scheduled"]) == 1 and "skip_routes" not in _marker()
+
+
+def test_fallback_passed_over_before_another_limit(env):
+    """codex halts, copilot is not set up, zai is reached and halts too."""
+    env["config"]["fallback_providers"] = [COPILOT, ZAI]
+    _halt_turn()
+    env["windows"]["zai"] = [Window("5-hour", 100.0, time.time() + H)]
+    _halt_turn(provider="zai")
+    (_, resume_at), = env["scheduled"]
+    assert abs(resume_at.timestamp() - time.time() - H) < 5  # not "copilot is open: in 2 minutes"
+    assert _marker()["skip_routes"] == [["copilot", "gpt-5"]]
+
+
+def test_all_failed_fallbacks_of_a_turn_are_collected(env):
+    """codex halts, copilot is not set up, zai halts, custom does not work either."""
+    env["config"]["fallback_providers"] = [COPILOT, ZAI, CUSTOM]
+    _halt_turn()
+    env["windows"]["zai"] = [Window("5-hour", 100.0, time.time() + H)]
+    _halt_turn(provider="zai")
+    assert env["scheduled"] == []
+    _end_turn()
+    (_, resume_at), = env["scheduled"]
+    assert abs(resume_at.timestamp() - time.time() - H) < 5
+    assert _marker()["skip_routes"] == [["copilot", "gpt-5"], ["custom", "m"]]  # zai reopens: not broken
+
+
+def test_a_new_turn_considers_all_fallbacks_again(env):
+    env["config"]["fallback_providers"] = [COPILOT, ZAI]
+    _halt_turn()
+    env["windows"]["zai"] = [Window("5-hour", 100.0, time.time() + H)]
+    _halt_turn(provider="zai", turn_id="t2")  # another turn, already running on zai
+    (_, resume_at), = env["scheduled"]
+    assert resume_at.timestamp() - time.time() < 130 and "skip_routes" not in _marker()
+
+
+def test_job_waits_for_the_halted_provider_not_the_broken_fallback(env, attempt):
+    env["config"]["fallback_providers"] = [COPILOT]
+    _due_marker(skip_routes=[["copilot", "gpt-5"]])
+    assert [_run(), _run()] == ["hop", "hop"] and "attempts" not in _marker() and attempt.prompts == []
+    env["windows"]["openai-codex"] = []
+    attempt.code = 0
+    assert _run() == "resumed"
+
+
+def test_job_still_uses_other_models_and_fallbacks(env, attempt):
+    env["config"]["fallback_providers"] = [COPILOT, CUSTOM]
+    attempt.code = 0
+    _due_marker(skip_routes=[["copilot", "gpt-5"]])
+    assert _run() == "resumed"
+
+
+@pytest.mark.parametrize("value", [None, "x", 5, [1, ["a"], ["a", "b", "c"]]])
+def test_corrupt_skip_routes_are_ignored(env, attempt, value):
+    attempt.code = 0
+    _due_marker(skip_routes=value)
+    assert _run() == "resumed"
+
+
+def test_skipped_fallbacks_survive_a_later_scheduling(recovery, env, monkeypatch):
+    _change_marker(skip_routes=[["copilot", "gpt-5"]])
+    _other_session_calls(monkeypatch)
+    assert _marker()["job_name"] and _marker()["skip_routes"] == [["copilot", "gpt-5"]]
+    assert "did not work: copilot." in env["notes"][-1][2]
+
+
+def test_failed_switch_respects_the_maximum_wait(env):
+    _set_max_wait(env, 1)
+    env["config"]["fallback_providers"] = [COPILOT]
+    _halt_turn()
+    _end_turn()
+    assert env["scheduled"] == [] and _note(env)[0] == "session not resumed"
+
+
+def test_session_end_fails_open(env, monkeypatch, caplog):
+    env["config"]["fallback_providers"] = [COPILOT]
+    _halt_turn()
+    monkeypatch.setattr(plugin, "_plan", lambda *a, **k: 1 / 0)
+    _end_turn()
+    assert "on_session_end failed" in caplog.text

@@ -22,6 +22,8 @@ F (recovery): `hermes cron create` fails for one halt. Expect: a marker without 
 G (spacing): two sessions halt at the same limit. Expect: two jobs, at least 5 minutes apart.
 H (cleanup): one of those jobs retired 8 days ago. Expect: it is removed with its output and
    script when the other one retires; that one and the user's own cron job stay.
+I (broken fallback): the only fallback is not set up, or rejects the login. Expect: a resume for
+   the halted provider once the turn has failed, and a job that ignores that fallback.
 """
 import hashlib
 import json
@@ -273,6 +275,20 @@ def main() -> int:
         assert not output.exists() and not old_script.exists() and new_script.exists()
         assert (home / "scripts" / "own.py").exists() and list(json.loads(record.read_text(encoding="utf-8"))) == [new]
         print("H OK: a job retired 8 days ago is removed with output and script, everything else stays")
+        # --- I: fallbacks that do not work ----------------------------------------------------
+        rejected = OK_ROUTE.replace("/ok/v1", "/bad/v1").replace("fake-ok", "fake-bad")
+        for name, chain, key in (("not set up", COPILOT_ROUTE, "copilot/gpt-5"), ("login rejected", rejected, "custom/fake-bad")):
+            home = make_home(base, "i" + key[:2], "fallback_providers:\n" + chain)  # no copilot plugin in this home
+            hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+            found, = markers(home)
+            marker = json.loads(found.read_text(encoding="utf-8"))
+            assert marker["provider"] == "zai" and marker["skip_routes"] == [key.split("/")], marker
+            assert key in hermes(home, "autoretry", "status").stdout
+            marker["fire_at"] = "2000-01-01T00:00:00+00:00"
+            found.write_text(json.dumps(marker), encoding="utf-8")
+            script, = (home / "scripts").glob("autoresume_*.py")
+            assert run().strip().endswith(": hop"), "the broken fallback must not count as open"
+            print(f"I OK: fallback {name}, resume scheduled for the halted provider")
         print("E2E OK")
         return 0
     finally:

@@ -46,9 +46,9 @@ and a month-long Copilot bench once its allowance is spent. v0.4.0 makes waiting
 sturdier: one hourly job per session that a failed check can't stop, up to three
 tries for a resume that fails or is cut off, a resume message that explains the
 interruption, and providers that count as open again as soon as a call succeeds.
-Added since: `hermes autoretry status` and `cancel`, desktop notifications, a
+v0.5.0 adds `hermes autoretry status` and `cancel`, desktop notifications, a
 maximum wait, spacing between sessions that resume together, retries when a job
-can't be created, and clean-up of old jobs.
+can't be created, clean-up of old jobs, and a resume when a fallback doesn't work.
 
 The unit tests run on Windows, macOS and Linux for every push. The end-to-end test
 with a real Hermes was last run on macOS; earlier versions were also tested that
@@ -135,9 +135,9 @@ Bought extra premium requests? Delete the `"copilot"` entry from
 When the primary reopens, Hermes switches back to it at the start of the
 next turn.
 
-Check that each fallback really works in Hermes. The plugin counts one that isn't
-set up as usable, and then no resume is scheduled: see
-[`docs/limitations.md`](docs/limitations.md).
+If a fallback turns out not to work, for example because it isn't set up in Hermes
+or its login was revoked, the plugin schedules a resume after all and names the
+fallback in the notification.
 
 ## Quick start
 

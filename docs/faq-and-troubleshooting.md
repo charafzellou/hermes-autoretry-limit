@@ -31,10 +31,9 @@ Check, in order:
    to other providers first. If a fallback provider succeeded, the turn
    continued and there's nothing to schedule — working as intended.
 
-   If the log says `Hermes's fallback chain switches to it` but the session
-   stopped anyway, look for `Fallback to <provider> failed` right after it. That
-   fallback isn't set up in Hermes: see "A fallback that isn't set up counts as
-   usable" in [`limitations.md`](limitations.md).
+   If no fallback worked, the log says `no fallback took over` and a resume is
+   scheduled. Hermes's own reason is in the lines before it, for example
+   `Fallback to <provider> failed: provider not configured`.
 
 4. **Is the reset too far away?**
 
@@ -204,8 +203,8 @@ WARN: registration adds hook 'transform_api_error_classification' not listed in 
 
 Means `plugin.yaml`'s `provides_hooks:` list doesn't match what
 `register()` actually calls `ctx.register_hook()` with in `__init__.py`.
-The plugin registers FOUR hooks (the classifier transform, and the error,
-turn-start and successful-call observers); all must be listed. If you've edited
+The plugin registers FIVE hooks (the classifier transform, and the error,
+turn-start, successful-call and turn-end observers); all must be listed. If you've edited
 either file, make sure they agree. The shipped version of this plugin has them in sync; this
 warning should only appear if you're modifying the plugin.
 

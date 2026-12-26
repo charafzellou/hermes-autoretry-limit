@@ -1,5 +1,5 @@
 name: hermes-autoretry-limit
-version: "0.4.1"
+version: "0.5.0"
 description: >
   Detects a subscription usage-window halt (Claude Pro/Max OAuth, OpenAI Codex
   ChatGPT plan, Z.AI GLM Coding Plan, GitHub Copilot), makes Hermes stop retrying
@@ -17,3 +17,4 @@ provides_hooks:
   - api_request_error
   - pre_llm_call
   - post_api_request
+  - on_session_end

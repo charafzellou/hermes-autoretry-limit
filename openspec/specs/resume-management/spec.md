@@ -86,3 +86,10 @@ The status SHALL mark a session whose job could not be created yet, and a sessio
 #### Scenario: Scheduler was not running
 - **WHEN** a session was scheduled while no scheduler was running
 - **THEN** the status says so and points to `hermes cron status`
+
+### Requirement: Show fallbacks that failed
+The status SHALL name the fallbacks that failed to take over when a waiting session halted.
+
+#### Scenario: Fallback not set up
+- **WHEN** a session waits because `copilot/gpt-5` could not take over
+- **THEN** its entry names `copilot/gpt-5`

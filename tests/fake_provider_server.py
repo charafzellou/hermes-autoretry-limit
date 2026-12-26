@@ -5,6 +5,7 @@
 /zai/...  -> always 429 with Z.AI's 1308 body (a closed GLM Coding Plan 5-hour window),
              unless the key is SECOND_KEY (another account that still has usage)
 /copilot/... -> always 402 quota_exceeded (a spent Copilot monthly allowance)
+/bad/... -> always 401 (a revoked login)
 anything else -> a normal chat completion whose text is E2E-OK (streaming or not)
 Every request line is appended to the log file so the E2E can assert the order.
 """
@@ -43,6 +44,8 @@ class Handler(BaseHTTPRequestHandler):
         req = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
         if self.path.startswith("/zai/") and SECOND_KEY not in (self.headers.get("Authorization") or ""):
             return self._json(429, {"error": {"code": "1308", "message": "Usage limit reached for 5 hour."}})
+        if self.path.startswith("/bad/"):
+            return self._json(401, {"error": {"message": "invalid api key", "code": "invalid_api_key"}})
         if self.path.startswith("/copilot/"):
             return self._json(402, {"error": {"message": "You have no quota", "code": "quota_exceeded"}})
         model, now = req.get("model", "fake-ok"), int(time.time())

@@ -230,3 +230,9 @@ def test_status_names_scheduling_problems(folder):
 def test_cancel_a_session_without_a_job(folder, autoretry):
     state.write_marker(folder, "abc", {"session_id": "abc", "unscheduled": True})
     assert autoretry("cancel", "abc") == 0 and _waiting(folder) == []
+
+
+def test_status_names_fallbacks_that_failed(folder):
+    _wait(folder, "abc", fire_at=_iso(5), skip_routes=[["copilot", "gpt-5"], ["custom", "m"]])
+    assert "    Not used:    copilot/gpt-5, custom/m (did not work when the session stopped)" in \
+        plugin.cli.format_status(_status(folder), max_attempts=3).splitlines()

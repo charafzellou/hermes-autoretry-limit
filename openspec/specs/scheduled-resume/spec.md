@@ -163,3 +163,14 @@ When a job fires and more than the maximum wait plus 2 hours has passed since th
 #### Scenario: Halt time unknown
 - **WHEN** the marker has no readable halt time
 - **THEN** the resume does not expire
+
+### Requirement: Ignore fallbacks that failed
+A job SHALL NOT count a route as open if that route failed to take over when its session halted. A new halt SHALL consider all routes again.
+
+#### Scenario: Only the failed fallback seems open
+- **WHEN** the job fires, the halted provider is still closed and the only other route failed at the halt
+- **THEN** the outcome is `hop` and no attempt is used
+
+#### Scenario: Halted provider reopens
+- **WHEN** the job fires after the halted provider has reopened
+- **THEN** the session is resumed
