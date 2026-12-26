@@ -19,8 +19,8 @@ Detection is keyed on an explicit alias table (`_PROVIDER_ALIASES` in
   next month 00:00 UTC — GitHub's reset. If your plan resets on a personal
   billing date instead, Copilot stays benched until the calendar month rolls
   over or a Copilot call succeeds, for example as your primary provider (or
-  lift it manually: delete `"copilot"` from `state/provider_halts.json`). Hermes's fallback walk skips it via a wrapper
-  around Hermes's private `_should_skip_fallback_candidate`; if a Hermes
+  lift it manually: delete `"copilot"` from `state/provider_halts.json`).
+  Hermes's fallback walk skips it via a wrapper around Hermes's private `_should_skip_fallback_candidate`; if a Hermes
   upgrade renames that function the plugin logs a warning and Copilot gets
   one instant 402 per walk instead.
 
@@ -77,18 +77,24 @@ actually serviced. See [`installation.md`](installation.md) and
 The infinite loop is the point, but know its cost: if an account is
 permanently blocked in a way that still *looks* like a usage limit, the
 plugin costs one failed request per window plus one quota check per
-provider at each hourly check, forever. To stop it:
+provider at each hourly check. Each new halt restarts the 31 days a session may
+wait, so this can go on forever. To stop it:
 
 ```bash
+hermes autoretry cancel --all    # first: a queued job still resumes its session
 hermes plugins disable hermes-autoretry-limit
-hermes cron list        # find leftover jobs
-hermes cron remove <job_id>
 ```
 
-A failure to schedule the resume (e.g. `hermes cron create` errors out) is
-logged and no marker is written, so the next halt in that session tries again.
-Once the job exists, no failed check can stop the later ones. Cron output is delivered locally, so look there if a session
-never came back.
+If creating the job fails (e.g. `hermes cron create` errors out), the plugin tries
+once more at once and then every 5 minutes, in the background of the Hermes
+process that saw the limit. If that process has ended, the next provider call in
+any session starts the tries again. So the one case left is a computer on which
+Hermes doesn't run at all. `hermes autoretry status` shows such sessions as "not
+scheduled yet". If `hermes cron create` takes longer than 30 seconds, it may have
+worked after all; the extra job then finds that it isn't needed and retires.
+
+Once the job exists, no failed check can stop the later ones. Cron output is
+delivered locally, so look there if a session never came back.
 
 ## A resume gets three attempts
 
@@ -115,20 +121,59 @@ you resume it.
   before saving it. The resume message asks the model to check the current state
   first, which lowers that risk but doesn't remove it.
 
-## Configuration lives in Hermes's fallback_providers
+## Settings
 
-The plugin has no settings block of its own. Which backup providers to use,
-their models, and the order they are tried in all come from Hermes's native
-`fallback_providers` list in `config.yaml` (manage it with
-`hermes fallback add` / `list` / `remove`); the primary `model:` always comes
+The plugin has two settings of its own, both read each time they are needed.
+
+**`max_wait_hours`** is the longest a session may wait for a reset. The default is
+744 (31 days), which covers every known reset, including Copilot's on the 1st of
+the month. `0` removes the maximum.
+
+```bash
+hermes config set plugins.entries.hermes-autoretry-limit.settings.max_wait_hours 48
+```
+
+If the first provider reopens later than that, nothing is scheduled, and the log
+gives the manual resume command. A session that is already waiting expires at its
+next hourly run once the maximum plus 2 hours have passed since its halt. The
+plugin can't tell whether you still want a session, so use a lower value, or
+`hermes autoretry cancel`, if you often abandon sessions at a limit.
+
+**`notify`** is where notifications go: `desktop` (the default), `off`, or any
+target that `hermes send --to` accepts, such as `telegram` or `discord:#ops`.
+
+```bash
+hermes config set plugins.entries.hermes-autoretry-limit.settings.notify telegram
+```
+
+You are told when a session starts waiting, when scheduling failed, when a resume
+has finished, and when a session won't be resumed (with the manual command). Not
+for hourly checks, attempts that will be repeated, or a switch to a fallback
+provider. The text holds the provider, times, the session ID and the resume
+command, never anything from the conversation. Delivery isn't guaranteed: a
+failure is only logged, and nothing is sent again.
+
+Which backup providers to use, their models, and the order they are tried in
+all come from Hermes's native `fallback_providers` list in `config.yaml` (manage
+it with `hermes fallback add` / `list` / `remove`); the primary `model:` always comes
 first. With no chain configured, every halt simply waits for the halted
 provider to reopen, as in v0.2.
 
-There are also no environment variable knobs: the retry buffer
-(`RESUME_BUFFER_SECONDS`), and the
-exhaustion threshold (`EXHAUSTED_PERCENT`) can only be changed by editing
-the source. They live at the top of `schedule.py` / `limits.py` on purpose —
-small, visible, tweakable constants.
+There are no environment variable knobs: the retry buffer
+(`RESUME_BUFFER_SECONDS`) and the exhaustion threshold (`EXHAUSTED_PERCENT`) can
+only be changed by editing the source. They live at the top of `schedule.py` /
+`limits.py` on purpose — small, visible, tweakable constants.
+
+## A fallback that isn't set up counts as usable
+
+The plugin knows whether a fallback has usage left, not whether Hermes can use it.
+If one is listed in `fallback_providers` but has no login or its Hermes plugin is
+missing, the plugin leaves the turn to it and schedules nothing. Hermes then can't
+switch, and the session stays stopped without a resume or a notification. Hermes's
+log says `Fallback to <provider> failed: provider not configured`.
+
+Until this is fixed, try each fallback once after adding it, for example with
+`hermes chat --provider <provider> -m <model> -q "Say OK" --oneshot`.
 
 ## Failover is per provider, not per model
 
@@ -147,16 +192,20 @@ retried — the plugin's reset time does not feed it. So the switch back can
 come a few minutes early (one cheap failed call, then the chain again) or a
 bit later than the exact reset.
 
-## Multiple sessions halted by the same account-wide limit
+## Several sessions stopped by the same limit
 
-If you have several Hermes sessions all halted by the same account-wide
-usage cap, each schedules its own independent resume job, all landing at
-roughly the same reset time (since it's the same account window). When
-they fire, they'll all try to resume within moments of each other. This
-should be fine in practice — they're independent conversations and will
-serialize naturally through Hermes's own credential/rate-limit handling —
-but a burst of near-simultaneous resumes could itself briefly re-trip a
-short-lived rate limit. Not observed in testing, but worth knowing about.
+Sessions that wait for the same reset don't all resume in the same minute. Each
+job gets a minute of the hour at least 5 minutes from those of the other waiting
+sessions, in the order in which they halted. After a reset at 03:00, three
+sessions start at 03:01, 03:06 and 03:11.
+
+- If the first session uses up the window again, the later ones see that it is
+  closed and keep waiting, without using one of their three attempts.
+- The head start is all they get: sessions don't wait for each other to finish,
+  so long ones can overlap and share the window.
+- With many sessions waiting, the last ones start up to 55 minutes after the
+  reset. An hour has room for 12; any more share the earliest minute.
+- Jobs that are already scheduled are never moved.
 
 ## Halts are recorded per provider, not per credential
 
@@ -182,16 +231,18 @@ successful call, the next one cancels the resume and clears the halt record
 instead. This can also happen in the first seconds of a new Hermes home, while
 Hermes installs its default plugins.
 
-## Windows-first testing
+## What has been tested where
 
-Developed and verified end-to-end on Windows (including the real
-`hermes cron create` / `hermes cron list` / `hermes cron remove` round
-trip). Nothing in the code is Windows-specific — paths go through
-`pathlib.Path` and `hermes_constants.get_hermes_home()` rather than
-hardcoded separators. `tests/e2e_failover.py` and the hourly job's full cycle
-have also passed on macOS. GitHub runs the unit tests on Windows, macOS and
-Linux, but they use a stand-in for Hermes: a full run with a real Hermes has not
-been done on Linux. If you hit a platform-specific issue, please file it.
+- **Unit tests:** Windows, macOS and Linux, on GitHub for every push. They use a
+  stand-in for Hermes.
+- **End-to-end test with a real Hermes** (`tests/e2e_failover.py`): last run on
+  macOS. Earlier versions were developed and tested on Windows. Never on Linux.
+- **Real providers:** the usage lookups. Every halt and resume in the tests uses a
+  fake provider.
+
+Nothing in the code is specific to one system except file locking and desktop
+notifications, which have a variant for each. If you hit a platform-specific
+issue, please file it.
 
 ## Doesn't detect halts retroactively
 
@@ -210,5 +261,4 @@ but internal enough that a future Hermes refactor could move them. The
 failure mode is graceful: if the usage helper is missing, a warning is logged
 and detection relies on error text; any other error inside the transform hook
 is logged and declined, and Hermes classifies normally. The cron interaction
-goes through the `hermes
-cron` CLI only.
+goes through the `hermes cron` CLI only.

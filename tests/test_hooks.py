@@ -19,19 +19,26 @@ def env(tmp_path, monkeypatch):
     scheduled = []
     monkeypatch.setattr(plugin, "_STATE_DIR", tmp_path / "state")
     monkeypatch.setattr(plugin.limits, "_CACHE", {})
+    monkeypatch.setattr(plugin, "_LAST_RECOVERY_CHECK", None)
+    monkeypatch.setattr(plugin, "_RETRY_THREAD", None)
+    monkeypatch.setattr(plugin, "_retry_loop", lambda: None)  # no real background work in tests
     plugin._PENDING.clear()
 
-    def fake_schedule(*, session_id, resume_at):
+    def fake_schedule(*, session_id, resume_at, fire_at):
         scheduled.append((session_id, resume_at))
         n = len(scheduled)
-        return ScheduledJob(f"job-{n}", f"name-{n}", fire_time(resume_at))
+        return ScheduledJob(f"job-{n}", f"name-{n}", fire_at)
 
     monkeypatch.setattr(plugin, "schedule_resume_job", fake_schedule)
     windows = {"openai-codex": [Window("Session", 100.0, time.time() + 3 * H)]}
     monkeypatch.setattr(plugin.limits, "fetch_windows_cached", lambda p: windows.get(p, []))
     config = {"model": {"provider": "openai-codex", "default": "gpt-5"}}
     monkeypatch.setattr(plugin, "_load_hermes_config", lambda: config)
-    return {"scheduled": scheduled, "windows": windows, "config": config}
+    notes = []  # (target, title, body, in background?)
+    monkeypatch.setattr(plugin.notify, "send", lambda *note: notes.append((*note, False)))
+    monkeypatch.setattr(plugin.notify, "send_in_background", lambda *note: notes.append((*note, True)))
+    monkeypatch.setattr(plugin, "remove_job", lambda name: pytest.fail(f"unexpected removal of {name}"))
+    return {"scheduled": scheduled, "windows": windows, "config": config, "notes": notes}
 
 
 def _halt_turn(session_id="sess-1", provider="openai-codex"):
@@ -127,10 +134,13 @@ def test_requires_our_verdict_reason(env):
     assert env["scheduled"] == []
 
 
-def test_failed_scheduling_writes_no_marker(env, monkeypatch):
+def test_failed_scheduling_stores_a_marker_without_a_job(env, monkeypatch):
     monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: None)
     _halt_turn()
-    assert _marker() is None
+    marker = _marker()
+    assert marker["unscheduled"] and marker["provider"] == "openai-codex" and marker["platform"] == "cli"
+    assert "job_name" not in marker and "fire_at" not in marker
+    assert plugin._iso_epoch(marker["reset_at"]) > time.time() + 2.9 * H
 
 
 def test_failed_scheduling_keeps_existing_marker(env, monkeypatch):
@@ -148,9 +158,12 @@ def test_register_registers_hooks():
         def register_hook(self, name, cb):
             seen.append(name)
 
+        def register_cli_command(self, name, help, setup_fn, handler_fn):
+            seen.append(name)
+
     plugin.register(Ctx())
     assert seen == ["transform_api_error_classification", "api_request_error", "pre_llm_call",
-                    "post_api_request"]
+                    "post_api_request", "autoretry"]
 
 
 def test_successful_call_clears_pending_resume(env):
@@ -503,3 +516,532 @@ def test_one_shot_handover_does_not_revive_a_deleted_marker(env, events, monkeyp
     monkeypatch.setattr(plugin, "schedule_resume_job", progress_meanwhile)
     _due_marker(job_name=None)
     assert _run(job_name=None) == "obsolete" and _marker() is None
+
+
+# --- maximum wait ---------------------------------------------------------------------
+
+
+def _set_max_wait(env, value):
+    env["config"]["plugins"] = {"entries": {"hermes-autoretry-limit": {"settings": {"max_wait_hours": value}}}}
+
+
+def _halt_reopening_in(env, hours):
+    env["windows"]["openai-codex"] = [Window("Session", 100.0, time.time() + hours * H)]
+    _halt_turn()
+
+
+def test_default_maximum_covers_the_longest_month(env):
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    longest = plugin.limits.next_month_start_epoch(start.timestamp()) - start.timestamp()
+    assert longest == 31 * 24 * H == plugin._max_wait_seconds()
+    _halt_reopening_in(env, 31 * 24 - 0.01)
+    assert len(env["scheduled"]) == 1
+
+
+def test_reset_beyond_the_maximum_is_not_scheduled(env, caplog):
+    _set_max_wait(env, 48)
+    _halt_reopening_in(env, 7 * 24)
+    assert env["scheduled"] == [] and _marker() is None
+    assert "hermes --resume sess-1" in caplog.text and "max_wait_hours" in caplog.text
+
+
+def test_zero_removes_the_maximum(env):
+    _set_max_wait(env, 0)
+    _halt_reopening_in(env, 60 * 24)
+    assert len(env["scheduled"]) == 1
+
+
+@pytest.mark.parametrize("value, hours", [(24, 24), (1.5, 1.5), ("36", 36)])
+def test_max_wait_setting(env, value, hours):
+    _set_max_wait(env, value)
+    assert plugin._max_wait_seconds() == hours * H
+
+
+@pytest.mark.parametrize("value", ["soon", -1, True, [], float("nan"), float("inf")])
+def test_invalid_max_wait_counts_as_the_default(env, caplog, value):
+    _set_max_wait(env, value)
+    assert plugin._max_wait_seconds() == 31 * 24 * H and "not a number of hours" in caplog.text
+
+
+@pytest.mark.parametrize("config", [None, [], {"entries": None}, {"entries": {"hermes-autoretry-limit": 5}}])
+def test_unusual_config_has_the_default_maximum(env, config):
+    env["config"]["plugins"] = config
+    assert plugin._max_wait_seconds() == 31 * 24 * H
+
+
+def _waited(hours, **extra):
+    halted = datetime.now(timezone.utc) - timedelta(hours=hours)
+    _due_marker(scheduled_at=halted.isoformat(), **extra)
+
+
+def test_resume_expires_after_the_maximum(env, attempt, capsys):
+    _waited(40 * 24)
+    assert _run() == "expired" and attempt.prompts == []
+    assert "hermes --resume sess-1" in capsys.readouterr().out
+    assert _marker() is None and attempt.events == [("retire", "name-0")]
+
+
+def test_first_check_after_a_full_month_still_resumes(attempt):
+    attempt.code = 0
+    _waited(31 * 24 + 0.05)
+    assert _run() == "resumed"
+
+
+def test_lowered_maximum_expires_a_wait_that_is_not_due(env, attempt):
+    _set_max_wait(env, 24)
+    _waited(30, fire_at=(datetime.now(timezone.utc) + timedelta(days=5)).isoformat())
+    assert _run() == "expired"
+
+
+@pytest.mark.parametrize("scheduled_at", [None, "garbage"])
+def test_unknown_halt_time_never_expires(env, attempt, scheduled_at):
+    attempt.code = 0
+    _set_max_wait(env, 1)
+    _due_marker(scheduled_at=scheduled_at)
+    assert _run() == "resumed"
+
+
+def test_no_maximum_never_expires(env, attempt):
+    attempt.code = 0
+    _set_max_wait(env, 0)
+    _waited(400 * 24)
+    assert _run() == "resumed"
+
+
+def test_running_attempt_does_not_expire(env, attempt):
+    _waited(40 * 24, attempts=1, attempt_started_at=datetime.now(timezone.utc).isoformat())
+    assert _run() == "busy" and _marker() is not None
+
+
+def test_old_one_shot_expires_too(env, events):
+    _waited(40 * 24, job_name=None)
+    assert _run(job_name=None) == "expired" and _marker() is None and events == []
+
+
+def test_cancelling_during_an_attempt_prevents_a_retry(attempt):
+    attempt.during = lambda: state.delete_marker(plugin._STATE_DIR, "sess-1")
+    assert _run_at(0) == "obsolete" and attempt.events == [("retire", "name-0")]
+    assert _run_at(1) == "obsolete" and len(attempt.prompts) == 1
+
+
+def test_cancelled_session_can_wait_again_after_a_new_halt(env):
+    _halt_turn()
+    state.delete_marker(plugin._STATE_DIR, "sess-1")
+    _halt_turn()
+    assert len(env["scheduled"]) == 2 and _marker()["job_name"] == "name-2"
+
+
+# --- sessions whose job could not be created ----------------------------------------------
+
+
+@pytest.fixture
+def recovery(env, monkeypatch):
+    """Sess-1 halted and has no job; its next try is due. Background work runs at once."""
+    class SyncThread:
+        def __init__(self, target, args, **_kwargs):
+            self.start = lambda: target(*args)
+            self.is_alive = lambda: False
+
+    monkeypatch.setattr(plugin.threading, "Thread", SyncThread)
+    monkeypatch.setattr(plugin, "_retry_loop", plugin._retry_round)
+    ns = SimpleNamespace(works=True, during=lambda: None, tries=0, scheduled=env["scheduled"])
+    real = plugin.schedule_resume_job
+
+    def schedule(**kwargs):
+        ns.tries += 1
+        ns.during()
+        return real(**kwargs) if ns.works else None
+
+    monkeypatch.setattr(plugin, "schedule_resume_job", schedule)
+    ns.works = False
+    _halt_turn()
+    ns.works, ns.tries = True, 0
+    _change_marker(tried_at=time.time() - 301)
+    return ns
+
+
+def _change_marker(**changes):
+    state.write_marker(plugin._STATE_DIR, "sess-1", {**_marker(), **changes})
+
+
+def _other_session_calls(monkeypatch, failed=False):
+    monkeypatch.setattr(plugin, "_LAST_RECOVERY_CHECK", None)
+    if failed:
+        plugin.on_api_request_error(provider="openrouter", session_id="other", reason="server_error")
+    else:
+        plugin.on_post_api_request(session_id="other", provider="openrouter")
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_any_call_in_another_session_schedules_it(recovery, monkeypatch, failed):
+    before = _marker()
+    _other_session_calls(monkeypatch, failed)
+    marker = _marker()
+    assert marker["job_name"] == "name-1" and marker["fire_at"]
+    assert "unscheduled" not in marker and "tried_at" not in marker
+    assert marker["scheduled_at"] == before["scheduled_at"]  # still the time of the halt
+    (_, resume_at), = recovery.scheduled
+    assert resume_at.isoformat() == before["reset_at"]
+
+
+def test_reset_that_passed_meanwhile_is_due_now(recovery, monkeypatch):
+    _change_marker(reset_at="2020-01-01T00:00:00+00:00")
+    _other_session_calls(monkeypatch)
+    assert 0 <= plugin._iso_epoch(_marker()["fire_at"]) - time.time() <= 120
+
+
+def test_recovery_waits_five_minutes_between_tries(recovery, monkeypatch):
+    recovery.works = False
+    _other_session_calls(monkeypatch)
+    _other_session_calls(monkeypatch)
+    assert recovery.tries == 1 and _marker()["unscheduled"]
+    _change_marker(tried_at=time.time() - 301)
+    recovery.works = True
+    _other_session_calls(monkeypatch)
+    assert recovery.tries == 2 and _marker()["job_name"]
+
+
+def test_one_process_looks_at_most_once_a_minute(recovery):
+    plugin.on_post_api_request(session_id="other", provider="openrouter")  # the halt has just looked
+    assert recovery.tries == 0
+
+
+def test_two_processes_create_one_job(recovery, monkeypatch):
+    recovery.during = lambda: plugin._schedule_unscheduled(["sess-1"])  # the other one, meanwhile
+    _other_session_calls(monkeypatch)
+    assert recovery.tries == 1 and _marker()["job_name"] == "name-1"
+
+
+def test_session_that_continued_is_not_scheduled(recovery, monkeypatch):
+    plugin.on_post_api_request(session_id="sess-1", provider="openai-codex")
+    _other_session_calls(monkeypatch)
+    assert recovery.tries == 0 and _marker() is None
+
+
+def test_session_that_continues_during_the_try_stays_cleared(recovery, monkeypatch):
+    recovery.during = lambda: state.delete_marker(plugin._STATE_DIR, "sess-1")
+    _other_session_calls(monkeypatch)
+    assert recovery.tries == 1 and _marker() is None
+
+
+def test_new_halt_schedules_at_once(recovery):
+    _halt_turn()
+    assert _marker()["job_name"] == "name-1" and "unscheduled" not in _marker()
+
+
+def test_recovery_never_reaches_hermes(recovery, monkeypatch, caplog):
+    def broken(**_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(plugin, "schedule_resume_job", broken)
+    _other_session_calls(monkeypatch)
+    monkeypatch.setattr(state, "waiting_markers", lambda *_a: 1 / 0)
+    _other_session_calls(monkeypatch)
+    assert "boom" in caplog.text and "ZeroDivisionError" in caplog.text
+
+
+class _Recorder:
+    """Stands in for threading.Thread and never ends."""
+    made: list = []
+
+    def __init__(self, **kwargs):
+        self.made.append(kwargs)
+
+    def start(self):
+        self.made.append("started")
+
+    def is_alive(self):
+        return True
+
+
+def test_recovery_runs_beside_the_turn_in_one_thread(env, monkeypatch):
+    monkeypatch.setattr(_Recorder, "made", [])
+    monkeypatch.setattr(plugin.threading, "Thread", _Recorder)
+    _other_session_calls(monkeypatch)
+    assert _Recorder.made == []  # nothing to do
+    monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: None)
+    _halt_turn()  # starts it at once, although this process has just looked
+    _halt_turn()
+    _other_session_calls(monkeypatch)
+    (kwargs, started) = _Recorder.made
+    assert kwargs["daemon"] is True and started == "started"
+
+
+def test_background_loop_needs_no_further_calls(env, monkeypatch):
+    rounds = iter([True, True, False])
+    naps = []
+    monkeypatch.undo()  # the real loop
+    monkeypatch.setattr(plugin, "_retry_round", lambda: next(rounds))
+    monkeypatch.setattr(plugin.time, "sleep", naps.append)
+    plugin._retry_loop()
+    assert naps == [60, 60]
+
+
+def test_a_round_goes_on_until_every_session_has_a_job(recovery):
+    recovery.works = False
+    assert plugin._retry_round() is True and plugin._retry_round() is True
+    assert recovery.tries == 1  # the second round was within five minutes
+    _change_marker(tried_at=time.time() - 301)
+    recovery.works = True
+    assert plugin._retry_round() is False and _marker()["job_name"]
+
+
+def test_failed_scheduling_leaves_an_older_job_in_charge(env, events, monkeypatch):
+    _due_marker()
+    monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: None)
+    _halt_turn()
+    assert "unscheduled" not in _marker() and _run() == "hop"
+
+
+def test_old_one_shot_does_not_claim_an_unscheduled_session(recovery, events):
+    assert _run(job_name=None) == "obsolete" and events == []
+    assert _marker()["unscheduled"]
+
+
+def test_missing_scheduler_is_noted(env, monkeypatch):
+    job = ScheduledJob("j", "n", datetime.now(timezone.utc) + timedelta(hours=1), scheduler_missing=True)
+    monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: job)
+    _halt_turn()
+    assert _marker()["scheduler_missing"] is True
+    plugin.on_post_api_request(session_id="sess-1", provider="openai-codex")
+    monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: job._replace(scheduler_missing=False))
+    _halt_turn()
+    assert "scheduler_missing" not in _marker()
+
+
+# --- notifications --------------------------------------------------------------------
+
+
+def _note(env):
+    """The only notification: (what, text, in background?)."""
+    (target, title, body, background), = env["notes"]
+    assert target == "desktop" and title.startswith("Hermes: ")
+    return title[len("Hermes: "):], body, background
+
+
+def _clock(epoch):
+    return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M")
+
+
+def test_waiting_is_announced_once(env):
+    _halt_turn()
+    _halt_turn()
+    what, body, background = _note(env)
+    assert what == "session waiting" and background
+    assert "openai-codex" in body and "sess-1" in body and _clock(plugin._iso_epoch(_marker()["fire_at"])) in body
+    assert "scheduler" not in body
+
+
+def test_waiting_names_a_missing_scheduler(env, monkeypatch):
+    job = ScheduledJob("j", "n", datetime.now(timezone.utc) + timedelta(hours=1), scheduler_missing=True)
+    monkeypatch.setattr(plugin, "schedule_resume_job", lambda **kw: job)
+    _halt_turn()
+    assert "hermes gateway install" in _note(env)[1]
+
+
+def test_failed_scheduling_is_announced_once_then_the_recovery(recovery, env, monkeypatch):
+    what, body, background = _note(env)  # from the fixture's halt
+    assert what == "resume not scheduled yet" and "hermes --resume sess-1" in body and background
+    recovery.works = False
+    _halt_turn()
+    _other_session_calls(monkeypatch)
+    assert len(env["notes"]) == 1
+    _change_marker(tried_at=time.time() - 301)
+    recovery.works = True
+    _other_session_calls(monkeypatch)
+    assert [title for _, title, _, _ in env["notes"]][1:] == ["Hermes: session waiting"]
+
+
+def test_wait_beyond_the_maximum_is_announced(env):
+    _set_max_wait(env, 48)
+    _halt_reopening_in(env, 7 * 24)
+    what, body, background = _note(env)
+    assert what == "session not resumed" and "48 hours" in body and "hermes --resume sess-1" in body and background
+
+
+def test_failover_is_not_announced(env):
+    _open_a_route(env)
+    _halt_turn()
+    assert env["notes"] == []
+
+
+def test_successful_resume_is_announced_from_the_job(env, attempt):
+    attempt.code = 0
+    assert _run_at(0) == "resumed"
+    what, body, background = _note(env)
+    assert what == "session resumed" and "sess-1" in body and not background
+
+
+def test_only_the_last_failed_attempt_is_announced(env, attempt):
+    assert _run_at(0) == _run_at(1) == "resume_failed" and env["notes"] == []
+    assert _run_at(2) == "resume_failed"
+    what, body, _ = _note(env)
+    assert what == "session not resumed" and "3" in body and "hermes --resume sess-1" in body
+
+
+@pytest.mark.parametrize("marker, outcome, text", [
+    ({"attempts": 3}, "gave_up", "3 automatic attempts"),
+    ({"scheduled_at": "2020-01-01T00:00:00+00:00"}, "expired", "744 hours")])
+def test_giving_up_and_expiring_are_announced(env, events, marker, outcome, text):
+    _due_marker(**marker)
+    assert _run() == outcome
+    what, body, background = _note(env)
+    assert what == "session not resumed" and text in body and "hermes --resume sess-1" in body and not background
+
+
+@pytest.mark.parametrize("marker, outcome", [
+    ({}, "hop"), ({"resumed_at": "2026-01-01T00:00:00+00:00"}, "obsolete"), ({"job_name": "newer"}, "obsolete"),
+    ({"fire_at": "2999-01-01T00:00:00+00:00"}, "early"),
+    ({"attempts": 1, "attempt_started_at": "now"}, "busy")])
+def test_quiet_outcomes(env, events, marker, outcome):
+    if marker.get("attempt_started_at"):
+        marker = {**marker, "attempt_started_at": datetime.now(timezone.utc).isoformat()}
+    _due_marker(**marker)
+    assert _run() == outcome and env["notes"] == []
+
+
+def test_halt_during_an_attempt_announces_only_the_new_wait(env, attempt):
+    def halt():
+        env["config"]["fallback_providers"] = []
+        _halt_turn()
+
+    attempt.code, attempt.during = 0, halt
+    _run_at(0)
+    assert _note(env)[0] == "session waiting"
+
+
+@pytest.mark.parametrize("code, title", [(0, "Hermes: session resumed"), (1, "Hermes: session not resumed")])
+def test_old_one_shot_result_is_announced(env, events, monkeypatch, code, title):
+    monkeypatch.setattr(plugin, "_launch_resume", lambda sid, prompt: code)
+    _open_a_route(env)
+    _due_marker(job_name=None)
+    _run(job_name=None)
+    assert [note[1] for note in env["notes"]] == [title]
+
+
+def test_notify_setting_reaches_the_sender(env):
+    env["config"]["plugins"] = {"entries": {"hermes-autoretry-limit": {"settings": {"notify": "telegram"}}}}
+    _halt_turn()
+    assert env["notes"][0][0] == "telegram"
+
+
+def test_failing_notification_changes_nothing(env, attempt, monkeypatch, caplog):
+    def broken(*_note):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(plugin.notify, "send", broken)
+    attempt.code = 0
+    assert _run_at(0) == "resumed" and _marker() is None and attempt.events == [("retire", "name-0")]
+    monkeypatch.setattr(plugin.notify, "send_in_background", broken)
+    env["config"]["fallback_providers"] = []
+    _halt_turn()
+    assert _marker()["job_name"] and "boom" in caplog.text
+
+
+# --- several sessions stopped by one limit --------------------------------------------
+
+
+def _fire_at(session_id):
+    return datetime.fromisoformat(state.read_marker(plugin._STATE_DIR, session_id)["fire_at"])
+
+
+def test_sessions_stopped_together_resume_five_minutes_apart(env):
+    reset = datetime(2100, 1, 1, 3, 0, tzinfo=timezone.utc)
+    _set_max_wait(env, 0)
+    env["windows"]["openai-codex"] = [Window("Session", 100.0, reset.timestamp())]
+    for sid in ("first", "second", "third"):
+        _halt_turn(session_id=sid)
+    assert [_fire_at(sid).strftime("%H:%M") for sid in ("first", "second", "third")] == ["03:01", "03:06", "03:11"]
+    marker = state.read_marker(plugin._STATE_DIR, "third")
+    assert datetime.fromisoformat(marker["reset_at"]) == reset  # the reset itself is unchanged
+
+
+def test_later_session_waits_if_the_first_used_up_the_window(env, attempt):
+    first = {"session_id": "first", "provider": "openai-codex", "job_name": "name-first",
+             "fire_at": _marker()["fire_at"]}
+    state.write_marker(plugin._STATE_DIR, "first", first)
+    env["config"]["fallback_providers"] = []
+    env["windows"]["openai-codex"] = [Window("Session", 0.0, time.time() + 5 * H)]
+    attempt.code = 0
+    assert plugin.run_scheduled_resume("first", job_name="name-first") == "resumed"
+    env["windows"]["openai-codex"] = [Window("Session", 100.0, time.time() + 5 * H)]
+    assert _run() == "hop" and "attempts" not in _marker() and len(attempt.prompts) == 1
+
+
+def test_recovered_and_converted_jobs_are_spaced_too(env, events, monkeypatch):
+    soon = datetime.now(timezone.utc) + timedelta(minutes=30)
+    other = fire_time(soon)
+    state.write_marker(plugin._STATE_DIR, "other", {"session_id": "other", "job_name": "o", "fire_at": other.isoformat()})
+    state.write_marker(plugin._STATE_DIR, "late", {"session_id": "late", "provider": "zai", "unscheduled": True,
+                                                   "reset_at": soon.isoformat()})
+    plugin._schedule_unscheduled(["late"])
+    assert _fire_at("late") == other + timedelta(minutes=5)
+    now = (soon - timedelta(hours=1)).timestamp()
+    _due_marker(job_name=None)
+    assert plugin._adopt_one_shot("sess-1", now) == "hop" and _fire_at("sess-1") == other + timedelta(minutes=10)
+
+
+def test_spacing_fails_open(env, monkeypatch, caplog):
+    monkeypatch.setattr(state, "reserve_slot", lambda *a, **k: 1 / 0)
+    _halt_turn()
+    (_, resume_at), = env["scheduled"]
+    assert _fire_at("sess-1") == fire_time(resume_at) and "spacing resumes failed" in caplog.text
+
+
+# --- removing old jobs ----------------------------------------------------------------
+
+
+@pytest.fixture
+def cleanup(env, monkeypatch):
+    """Two jobs that retired 8 days ago. ``cleanup.removed`` collects removals."""
+    ns = SimpleNamespace(removed=[], works=True)
+    monkeypatch.setattr(plugin, "remove_job", lambda name: ns.removed.append(name) or ns.works)
+    for name in ("old-1", "old-2"):
+        state.record_retired(plugin._STATE_DIR, name, now=time.time() - 8 * 24 * H)
+    return ns
+
+
+def _recorded():
+    return state.removable_jobs(plugin._STATE_DIR, min_age=0, limit=99)
+
+
+def test_retiring_is_recorded_and_clears_old_jobs(cleanup, events):
+    assert _run() == "obsolete"
+    assert cleanup.removed == ["old-1", "old-2"] and _recorded() == ["name-0"]
+
+
+def test_failed_retirement_is_not_recorded(cleanup, events, monkeypatch):
+    monkeypatch.setattr(plugin, "retire_job", lambda name: False)
+    assert _run() == "obsolete" and "name-0" not in _recorded()
+
+
+def test_failed_removal_is_tried_again_next_time(cleanup, events):
+    cleanup.works = False
+    assert _run() == "obsolete" and _recorded() == ["old-1", "old-2", "name-0"]
+    cleanup.works = True
+    assert _run() == "obsolete" and _recorded() == ["name-0"]
+
+
+def test_cleanup_comes_after_the_resumed_session(cleanup, attempt):
+    attempt.code = 0
+    attempt.during = lambda: cleanup.removed.append("session still running")
+    assert _run() == "resumed" and cleanup.removed == ["session still running", "old-1", "old-2"]
+
+
+@pytest.mark.parametrize("marker, outcome", [({}, "hop"), ({"fire_at": "2999-01-01T00:00:00+00:00"}, "early")])
+def test_waiting_runs_do_not_clean_up(cleanup, events, marker, outcome):
+    _due_marker(**marker)
+    assert _run() == outcome and cleanup.removed == []
+
+
+def test_broken_cleanup_leaves_the_outcome_alone(cleanup, attempt, monkeypatch, caplog):
+    attempt.code = 0
+    monkeypatch.setattr(plugin, "remove_job", lambda name: 1 / 0)
+    assert _run() == "resumed" and "removing old jobs failed" in caplog.text
+    _due_marker()
+    monkeypatch.setattr(state, "record_retired", lambda *a: 1 / 0)
+    assert _run() == "resumed" and "recording a retired job failed" in caplog.text
+
+
+def test_old_one_shots_are_never_recorded(cleanup, events):
+    assert _run(job_name=None) == "obsolete" and None not in _recorded() and "None" not in _recorded()

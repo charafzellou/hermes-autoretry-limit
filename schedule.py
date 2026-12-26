@@ -21,6 +21,7 @@ import logging
 import re
 import secrets
 import subprocess
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
@@ -31,7 +32,13 @@ logger = logging.getLogger("plugin.claude_usage_autoresume")
 # Hermes's own cron/quota_hold.py (HOLD_SLACK_SECONDS) — avoid firing one
 # tick before the window has actually reopened.
 RESUME_BUFFER_SECONDS = 60
+# Before the second and last try to create a job: enough for a busy cron store.
+_RETRY_PAUSE_SECONDS = 1
+# `hermes cron create` succeeds without a running scheduler and prints this warning.
+_NO_SCHEDULER_TEXT = "Scheduler is not ready"
 
+_JOB_PREFIX = "hermes-autoretry-limit-"
+_JOB_NAME_RE = re.compile(re.escape(_JOB_PREFIX) + r"[\w-]+")
 _JOB_ID_RE = re.compile(r"Created job:\s*([0-9A-Za-z_-]+)")
 
 
@@ -39,6 +46,7 @@ class ScheduledJob(NamedTuple):
     job_id: str
     name: str
     fire_at: datetime  # first run that may resume the session
+    scheduler_missing: bool = False  # Hermes said nothing is running its cron jobs
 
 
 def parse_job_id(stdout: str) -> Optional[str]:
@@ -113,15 +121,18 @@ def fire_time(resume_at: datetime) -> datetime:
 def _new_job_name(session_id: str, fire_at: datetime) -> str:
     """Unique per job, even for the same session and fire time: the name decides which
     job owns the session's marker and which job retires."""
-    return (f"hermes-autoretry-limit-{_safe_slug(session_id)}-{int(fire_at.timestamp())}"
+    return (f"{_JOB_PREFIX}{_safe_slug(session_id)}-{int(fire_at.timestamp())}"
             f"-{secrets.token_hex(3)}")
+
+
+def _script_path(job_name: str) -> Path:
+    return _SCRIPTS_DIR / f"autoresume_{job_name.removeprefix(_JOB_PREFIX)}.py"
 
 
 def _write_resume_script(session_id: str, job_name: str) -> Path:
     """One script per job, so a newer job never changes what an older one runs."""
     _SCRIPTS_DIR.mkdir(parents=True, exist_ok=True)
-    suffix = job_name.removeprefix("hermes-autoretry-limit-")
-    script_path = _SCRIPTS_DIR / f"autoresume_{suffix}.py"
+    script_path = _script_path(job_name)
     script_path.write_text(_RESUME_SCRIPT_TEMPLATE.format(
         session_id=session_id, job_name=job_name,
         plugin_dir=str(Path(__file__).resolve().parent)), encoding="utf-8")
@@ -143,36 +154,80 @@ def build_cron_command(*, job_name: str, fire_at: datetime, script_name: str) ->
     ]
 
 
-def _run_cron(cmd: list) -> Optional[str]:
-    """stdout of a `hermes cron` command, or None if it failed (logged, never raised)."""
+class CronTimeout(Exception):
+    """A `hermes cron` command took too long. It may still have done its work."""
+
+
+def _run_cron(cmd: list, *, fine_if: Optional[str] = None) -> Optional[str]:
+    """stdout of a `hermes cron` command, or None if it failed (logged). A failure whose
+    output contains ``fine_if`` counts as success. Raises only :class:`CronTimeout`."""
     label = " ".join(cmd[:3])
     try:
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired as exc:
+        logger.error("hermes-autoretry-limit: `%s` took longer than 30 s", label)
+        raise CronTimeout(label) from exc
     except Exception:
         logger.exception("hermes-autoretry-limit: `%s` failed to run", label)
         return None
-    if result.returncode != 0:
+    if result.returncode != 0 and not (fine_if and fine_if in result.stdout + result.stderr):
         logger.error("hermes-autoretry-limit: `%s` exited %s: %s",
-                     label, result.returncode, result.stderr.strip())
+                     label, result.returncode, (result.stderr.strip() or result.stdout.strip())[-500:])
         return None
     logger.debug("hermes-autoretry-limit: `%s` output: %s", label, result.stdout.strip())
     return result.stdout
 
 
-def schedule_resume_job(*, session_id: str, resume_at: datetime) -> Optional[ScheduledJob]:
-    """Queue the hourly resume job, or return None if scheduling failed (logged; the
-    caller is a fail-open plugin hook). job_id falls back to the name if unparsable."""
-    fire_at = fire_time(resume_at)
+def schedule_resume_job(*, session_id: str, resume_at: datetime,
+                        fire_at: Optional[datetime] = None) -> Optional[ScheduledJob]:
+    """Queue the hourly resume job, or return None if that failed twice (logged; the
+    caller is a fail-open plugin hook). ``fire_at`` is its first useful run, if that is not
+    right after ``resume_at``. job_id falls back to the name if unparsable."""
+    fire_at = fire_at or fire_time(resume_at)
     job_name = _new_job_name(session_id, fire_at)
     script_path = _write_resume_script(session_id, job_name)
-    stdout = _run_cron(build_cron_command(job_name=job_name, fire_at=fire_at,
-                                          script_name=script_path.name))
-    if stdout is None:
+    cmd = build_cron_command(job_name=job_name, fire_at=fire_at, script_name=script_path.name)
+    try:
+        stdout = _run_cron(cmd)
+        if stdout is None:
+            time.sleep(_RETRY_PAUSE_SECONDS)
+            stdout = _run_cron(cmd)
+    except CronTimeout:
+        # Not again at once: it could create the job twice. The script stays, because the
+        # job may exist after all; without a marker naming it, it retires by itself.
         return None
-    return ScheduledJob(parse_job_id(stdout) or job_name, job_name, fire_at)
+    if stdout is None:
+        script_path.unlink(missing_ok=True)
+        return None
+    missing = _NO_SCHEDULER_TEXT in stdout
+    if missing:
+        logger.warning("hermes-autoretry-limit: the resume of session %s is scheduled, but no Hermes "
+                       "scheduler is running, so it will not fire. Start it with: hermes gateway install "
+                       "(check with: hermes cron status)", session_id)
+    return ScheduledJob(parse_job_id(stdout) or job_name, job_name, fire_at, missing)
 
 
 def retire_job(job_name: str) -> bool:
     """Make the current run the job's last one. Not `hermes cron remove`: on a running
     job that kills the run (and the session it resumed) and deletes its saved output."""
-    return _run_cron(["hermes", "cron", "edit", job_name, "--repeat", "1"]) is not None
+    try:
+        return _run_cron(["hermes", "cron", "edit", job_name, "--repeat", "1"]) is not None
+    except CronTimeout:
+        return False
+
+
+def remove_job(job_name: str) -> bool:
+    """Delete a long retired job with its saved output, then its script. True if nothing is
+    left of it. The script goes last: a job that is still there needs it."""
+    if not _JOB_NAME_RE.fullmatch(job_name):
+        return False  # not one of ours, whatever the record says
+    try:
+        if _run_cron(["hermes", "cron", "remove", job_name], fine_if=f"'{job_name}' not found") is None:
+            return False
+        _script_path(job_name).unlink(missing_ok=True)
+        return True
+    except CronTimeout:
+        return False
+    except OSError:
+        logger.warning("hermes-autoretry-limit: could not delete %s", _script_path(job_name), exc_info=True)
+        return False

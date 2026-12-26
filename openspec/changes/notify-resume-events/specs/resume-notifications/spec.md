@@ -17,6 +17,10 @@ The plugin SHALL send one notification when a session starts waiting, when an au
 - **WHEN** a session is stored for a later scheduling try
 - **THEN** the notification says that scheduling failed and will be tried again
 
+#### Scenario: Scheduling works after all
+- **WHEN** the job of such a session is created later
+- **THEN** a second notification names the expected resume time
+
 #### Scenario: Resume finished
 - **WHEN** a resume attempt succeeds
 - **THEN** the notification says that the session was resumed
@@ -30,7 +34,7 @@ The plugin SHALL send one notification when a session starts waiting, when an au
 - **THEN** no notification is sent
 
 ### Requirement: Notification target
-The plugin setting `notify` SHALL choose the target: `desktop`, which is the default, `off`, or any target that `hermes send --to` accepts.
+The plugin setting `notify` SHALL choose the target: `desktop`, which is the default, `off`, or any target that `hermes send --to` accepts. A value that is not a target SHALL count as the default.
 
 #### Scenario: Setting not changed
 - **WHEN** `notify` is not set
@@ -41,7 +45,7 @@ The plugin setting `notify` SHALL choose the target: `desktop`, which is the def
 - **THEN** the message is sent to Hermes's Telegram home channel and no desktop notification is shown
 
 #### Scenario: Turned off
-- **WHEN** `notify` is `off`
+- **WHEN** `notify` is `off`, which YAML may store as `false`
 - **THEN** nothing is sent
 
 ### Requirement: No conversation content

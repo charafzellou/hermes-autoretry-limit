@@ -4,6 +4,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -211,3 +212,149 @@ def test_delete_marker_of_another_job_is_refused(tmp_path):
     state.write_marker(tmp_path, "s1", {"job_name": "j2"})
     assert state.delete_marker(tmp_path, "s1", job_name="j1") is False
     assert state.delete_marker(tmp_path, "s1", job_name="j2") is True
+
+
+# --- sessions without a job -----------------------------------------------------------
+
+
+def test_only_one_process_claims_an_unscheduled_session(tmp_path):
+    state.write_marker(tmp_path, "s1", {"session_id": "s1", "unscheduled": True, "tried_at": 1.0})
+    claims = [_python("""
+state._LOCK_WAIT_SECONDS = 60
+print(bool(state.claim_unscheduled(folder, "s1", now=time.time(), retry_seconds=300)))
+""", tmp_path) for _ in range(6)]
+    assert sorted(c.communicate()[0].strip() for c in claims) == ["False"] * 5 + ["True"]
+
+
+@pytest.mark.parametrize("marker, due", [
+    (None, False), ({"job_name": "j"}, False), ({"unscheduled": True}, True),
+    ({"unscheduled": True, "tried_at": NOW - 299}, False), ({"unscheduled": True, "tried_at": NOW - 300}, True)])
+def test_claim_only_when_due(tmp_path, marker, due):
+    if marker is not None:
+        state.write_marker(tmp_path, "s1", marker)
+    claim = state.claim_unscheduled(tmp_path, "s1", now=NOW, retry_seconds=300)
+    assert claim == ({**marker, "tried_at": NOW} if due else None)
+    assert state.read_marker(tmp_path, "s1") == (claim if due else marker)
+
+
+def test_conditional_write(tmp_path):
+    assert state.write_marker(tmp_path, "s1", {"a": 1}, only_if=lambda current: current is None) is True
+    assert state.write_marker(tmp_path, "s1", {"a": 2}, only_if=lambda current: current is None) is False
+    assert state.read_marker(tmp_path, "s1") == {"a": 1}
+
+
+# --- a minute of the hour for each job --------------------------------------------------
+
+
+def _at(clock, day=1):
+    return datetime.fromisoformat(f"2026-12-{day:02}T{clock}:00+00:00")
+
+
+def _reserve(folder, sid, clock, now=NOW, **kwargs):
+    return state.reserve_slot(folder, sid, _at(clock), gap_minutes=5, now=now, **kwargs).strftime("%H:%M")
+
+
+def _job(folder, sid, clock, day=1, **extra):
+    state.write_marker(folder, sid, {"session_id": sid, "job_name": f"job-{sid}",
+                                     "fire_at": _at(clock, day).isoformat(), **extra})
+
+
+def test_slot_is_the_earliest_run_when_nobody_is_near(tmp_path):
+    _job(tmp_path, "a", "02:06")
+    _job(tmp_path, "b", "09:56")
+    assert _reserve(tmp_path, "s", "03:01") == "03:01"
+
+
+@pytest.mark.parametrize("other, day, expected", [
+    ("03:59", 1, "04:08"),  # across the hour: 03:58 and 04:03 are too close to :59
+    ("17:59", 9, "04:08"),  # another hour and day: both check every hour, so they still meet
+    ("03:53", 1, "03:58"), ("03:54", 1, "04:03"), ("04:02", 1, "04:08"), ("04:03", 1, "03:58")])
+def test_slot_keeps_its_distance_on_the_clock_face(tmp_path, other, day, expected):
+    _job(tmp_path, "a", other, day)
+    assert _reserve(tmp_path, "s", "03:58") == expected
+
+
+def test_slots_in_other_time_zones(tmp_path):
+    state.write_marker(tmp_path, "a", {"session_id": "a", "job_name": "j", "fire_at": "2026-12-01T08:31:00+05:30"})
+    assert _reserve(tmp_path, "s", "03:01") == "03:06"  # 08:31 there is 03:01 UTC
+
+
+def test_twelve_slots_then_the_earliest(tmp_path):
+    slots = [_reserve(tmp_path, f"s{n}", "03:01") for n in range(12)]
+    assert slots == [f"{3 + (1 + 5 * n) // 60:02}:{(1 + 5 * n) % 60:02}" for n in range(12)]
+    assert _reserve(tmp_path, "s12", "03:01") == "03:01"
+
+
+def test_own_slot_and_sessions_without_a_job_do_not_count(tmp_path):
+    _job(tmp_path, "s", "02:01")  # scheduled again after another halt
+    _job(tmp_path, "done", "02:01", resumed_at="2026-01-01T00:00:00+00:00")
+    _job(tmp_path, "odd", "02:01", fire_at="garbage")
+    state.write_marker(tmp_path, "none", {"session_id": "none", "unscheduled": True, "fire_at": _at("02:01").isoformat()})
+    assert _reserve(tmp_path, "s", "03:01") == "03:01" == _reserve(tmp_path, "s", "03:01")
+
+
+def test_reservation_lapses_unless_a_marker_follows(tmp_path):
+    assert _reserve(tmp_path, "a", "03:01") == "03:01"
+    assert _reserve(tmp_path, "b", "03:01", now=NOW + 119) == "03:06"
+    assert _reserve(tmp_path, "c", "03:01", now=NOW + 121) == "03:01"
+    assert state.waiting_markers(tmp_path) == []  # the file is not mistaken for a marker
+
+
+def test_corrupt_slots_file_is_ignored(tmp_path):
+    for content in ("{", "[]", '{"a": 1, "b": {"reserved": "x"}, "c": {"reserved": 1e99, "fire_at": 5}}'):
+        (tmp_path / ".slots").write_text(content, encoding="utf-8")
+        assert _reserve(tmp_path, "s", "03:01") == "03:01"
+
+
+def test_parallel_processes_get_different_slots(tmp_path):
+    workers = [_python("""
+from datetime import datetime
+state._LOCK_WAIT_SECONDS = 60
+print(state.reserve_slot(folder, sys.argv[2], datetime.fromisoformat("2026-12-01T03:01:00+00:00"), gap_minutes=5).minute)
+""", tmp_path, f"s{n}") for n in range(8)]
+    assert sorted(int(w.communicate()[0]) for w in workers) == [1 + 5 * n for n in range(8)]
+
+
+# --- retired jobs ---------------------------------------------------------------------
+
+DAY = 24 * 3600
+
+
+def _removable(folder, **kwargs):
+    return state.removable_jobs(folder, **{"min_age": 7 * DAY, "limit": 10, "now": NOW, **kwargs})
+
+
+def test_jobs_are_removable_a_week_after_retiring(tmp_path):
+    for name, days in (("new", 1), ("week", 7), ("older", 8), ("almost", 6.99)):
+        state.record_retired(tmp_path, name, now=NOW - days * DAY)
+    assert _removable(tmp_path) == ["older", "week"]
+    state.forget_retired(tmp_path, "older")
+    state.forget_retired(tmp_path, "unknown")
+    assert _removable(tmp_path) == ["week"]
+    assert state.waiting_markers(tmp_path) == []
+
+
+def test_a_job_named_by_a_marker_is_never_removable(tmp_path):
+    state.record_retired(tmp_path, "j1", now=NOW - 8 * DAY)
+    state.write_marker(tmp_path, "s1", {"session_id": "s1", "job_name": "j1"})
+    assert _removable(tmp_path) == []
+    state.delete_marker(tmp_path, "s1")
+    assert _removable(tmp_path) == ["j1"]
+
+
+def test_removals_are_limited_oldest_first(tmp_path):
+    for n in range(25):
+        state.record_retired(tmp_path, f"j{n:02}", now=NOW - (30 - n) * DAY)
+    first = _removable(tmp_path)
+    assert first == [f"j{n:02}" for n in range(10)]
+    for name in first:
+        state.forget_retired(tmp_path, name)
+    assert _removable(tmp_path)[0] == "j10"
+
+
+@pytest.mark.parametrize("content", ["{", "[]", '{"j": "yesterday", "k": null}'])
+def test_corrupt_record_removes_nothing(tmp_path, content):
+    (tmp_path / ".retired").write_text(content, encoding="utf-8")
+    assert _removable(tmp_path) == []
+    state.record_retired(tmp_path, "j1", now=NOW - 8 * DAY)
+    assert _removable(tmp_path) == ["j1"]

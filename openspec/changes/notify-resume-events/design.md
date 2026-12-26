@@ -25,3 +25,10 @@ Events happen in two places: in a Hermes process when a session halts, and in th
 - [The system may block notifications from background programs, or a gateway running as a service may have no desktop] → The user checks it on a real computer in the last task. The saved job output stays as it is.
 - [Several sessions halt together and send several notifications] → One per session, once.
 - [Windows and Linux notifications cannot be seen from the development Mac] → Commands are covered by unit tests. A real check on Windows is part of the last task.
+
+## Verification
+
+- On macOS, a real halt in a throwaway Hermes home led to a notification. The system log shows that it was displayed and then dismissed by the user. macOS lists it under Script Editor.
+- `hermes send --quiet` also hides the reason for a failure, so the plugin does not use it.
+- On Windows, a unit test builds the notification with the real PowerShell but does not show it. It runs on GitHub.
+- Not run: a visible notification on Windows or Linux, and a real messaging platform.

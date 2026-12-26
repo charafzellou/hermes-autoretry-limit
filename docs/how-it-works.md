@@ -110,16 +110,18 @@ Claude 429 (usage window)  -> transform: billing/fail-fast/should_fallback (unch
                                                  (Hermes switches the turn to that route right now)
                                           no  -> mode "wait": ONE hourly cron job timed to
                                                  min(reopen epoch of every route), min +120 s
+                                                 (none if that is beyond max_wait_hours)
 Codex then halts mid-turn  -> same thing, considering only routes after codex (zai, copilot)
 Any successful API call    -> post_api_request deletes state/<sid>.json, so a queued job just retires,
                               and clears that provider's halt record if the record is older
                               (calls made by the job's own resume attempt keep the marker)
 Cron fires (every hour)    -> run_scheduled_resume(sid, job_name):
                                 no marker / already resumed / newer job -> retire, "obsolete"
-                                >120 s before marker fire_at -> "early" (same job runs again in an hour)
-                                no route usable -> "hop" (same job runs again in an hour)
                                 attempt still running (<55 min, no end reported) -> "busy"
                                 3 attempts already cut off -> retire, "gave_up"
+                                waited longer than max_wait_hours -> retire, "expired"
+                                >120 s before marker fire_at -> "early" (same job runs again in an hour)
+                                no route usable -> "hop" (same job runs again in an hour)
                                 else -> count the attempt, `hermes chat --resume sid` (starts on the
                                         primary; Hermes walks the chain to the open route)
                                           succeeded -> delete marker, retire, "resumed"
@@ -131,12 +133,11 @@ The plugin never switches providers itself: the fail-fast `billing` verdict
 already makes Hermes walk its own `fallback_providers` chain, and the plugin
 only decides whether a resume is needed. Every halt is recorded in
 `state/provider_halts.json` until it expires or a newer call to that provider
-succeeds; a route counts as usable when it has no future
-reopen time recorded there and, for providers with a usage API, no exhausted
-window that applies to its model. Unknown usage (no usage API, or a failed
-lookup) counts as usable: trying it costs at most one fast-failing call. Only
-routes AFTER the halted one count,
-because Hermes walks the chain forward within a turn. Copilot has no usage
+succeeds; a route counts as usable when it has no future reopen time recorded
+there and, for providers with a usage API, no exhausted window that applies to its
+model. Unknown usage (no usage API, or a failed lookup) counts as usable. Only
+routes AFTER the halted one count, because Hermes walks the chain forward within a
+turn. Copilot has no usage
 API, so it is usable unless it halted; a Copilot halt benches it until the
 1st of next month 00:00 UTC (see [`limitations.md`](limitations.md)).
 
@@ -182,11 +183,16 @@ With a concrete resume time, `schedule.py` does two things:
    - **No marker, already resumed, or the marker names a newer job** → retires
      the job and exits (`obsolete`). It waits 10 seconds and looks again before
      deciding a marker is missing, in case the job was only just created.
-   - **More than 2 minutes before the marker's `fire_at`** → exits (`early`).
-     These are the hourly runs ahead of the reset; they make no usage or LLM call.
    - **An earlier attempt started less than 55 minutes ago and never reported its
      end** → exits (`busy`), because it may still be running, for example after a
      gateway restart.
+   - **Three attempts were already used** → deletes the marker, prints the manual
+     resume command and retires the job (`gave_up`).
+   - **The session has waited longer than `max_wait_hours`** (31 days unless
+     changed) → deletes the marker, prints the manual resume command and retires
+     the job (`expired`).
+   - **More than 2 minutes before the marker's `fire_at`** → exits (`early`).
+     These are the hourly runs ahead of the reset; they make no usage or LLM call.
    - **Any configured route usable** → counts an attempt in the marker, then runs
      `hermes chat -q "<resume message>" --oneshot --resume <session_id> -Q`
      synchronously. Unknown usage counts as usable here too. If it succeeds, the
@@ -219,7 +225,10 @@ With a concrete resume time, `schedule.py` does two things:
    `--no-agent` means the job doesn't spend an LLM call of its own — it just
    runs the script and delivers its stdout. `<minute>` is the UTC minute of the
    resume time plus a buffer, rounded up, so one of the hourly runs lands right
-   after the reset. The 60-second buffer
+   after the reset. If another waiting session's job is less than 5 minutes away
+   on the clock face, the job moves on in steps of 5 minutes, so that sessions
+   stopped by the same limit don't resume all at once. The minute is reserved in
+   `state/.slots` while the job is being created. The 60-second buffer
    (`RESUME_BUFFER_SECONDS` in `schedule.py`) covers server-side clock
    drift: firing a minute late is harmless, firing early would just
    re-trigger the same "usage limit reached" error and waste the cron run.
@@ -234,12 +243,21 @@ Hermes's internal `cron/jobs.py` functions directly — the CLI is Hermes's
 stable, documented surface, and staying on it means this plugin should keep
 working across Hermes upgrades without needing to track internal refactors.
 
+If the command fails twice in a row, the plugin stores the marker without a job
+(`unscheduled`) and keeps trying every 5 minutes in a background thread, for the
+original resume time or for right now if that has passed. Before each try it
+claims the marker, so that two Hermes processes never create two jobs.
+
+The command also succeeds when no scheduler is running, and only prints a warning.
+The plugin logs that warning and notes it in the marker for
+`hermes autoretry status`.
+
 ## 5. Deduping and the infinite loop
 
 The plugin keeps a marker file at `state/<session_id>.json`. Unlike a
 one-shot "already scheduled" flag, the marker only blocks until its recorded
-`fire_at` has passed. Once a scheduled resume has fired (or its
-time has passed), the marker is stale: the next halt schedules a new resume.
+`fire_at` has passed. After that, the next halt schedules a new resume, whose job
+takes over the marker.
 A successful call in the session deletes the marker, so a job still queued for
 it retires at its next run without resuming anything.
 
@@ -255,9 +273,9 @@ That is the whole infinite loop:
   until a route actually opens.
 
 The marker records `session_id`, `provider`, the detection `source`, `mode`,
-`reset_at`, `fire_at`, the cron `job_id` and `job_name`, `platform`, when it was scheduled,
-and, once a resume has been tried, `attempts` and the `attempt_*` fields of a
-running attempt — useful for debugging (see [`faq-and-troubleshooting.md`](faq-and-troubleshooting.md)).
+`reset_at`, `fire_at`, the cron `job_id` and `job_name`, `platform`, when it was
+scheduled, and, once a resume has been tried, `attempts` and the `attempt_*` fields
+of a running attempt. `hermes autoretry status` shows the useful part of it.
 
 ## 6. What happens when a provider reopens
 
@@ -300,6 +318,18 @@ Every failure is printed with the exact command to resume manually
 if the attempt reported its failure (`resume_failed`), or at the next run if it
 was killed (`gave_up`).
 
+## 7. Telling you, and cleaning up
+
+`notify.py` sends a notification when a session starts waiting, when its job could
+not be created, when a resume has finished and when a session won't be resumed.
+From the hooks it does so in a background thread, so the Hermes turn doesn't wait;
+the cron job waits for it, for at most 10 seconds.
+
+Each job the plugin retires is recorded in `state/.retired`. At the end of a run
+that finishes its work, jobs recorded more than 7 days ago are removed with
+`hermes cron remove`, at most 10 at a time, and then their scripts. A job that a
+marker still names is never removed.
+
 ## Summary diagram
 
 ```
@@ -322,10 +352,15 @@ was killed (`gave_up`).
    resume already pending?  ── yes ──► no-op
               │ no
               ▼
+   beyond max_wait_hours?  ── yes ──► nothing scheduled, notify
+              │ no
+              ▼
+   pick a minute 5 min away from other waiting sessions
    write $HERMES_HOME/scripts/autoresume_<sid>-<fire_epoch>-<random>.py
    hermes cron create "<minute> * * * *" --script ... --no-agent
      (hourly; one run lands just after the earliest reopening)
-   marker written: state/<sid>.json
+   marker written: state/<sid>.json, notify
+     (creation failed: marker without a job, tried again every 5 min)
               │
               ▼
         ... time passes ...      (a successful call deletes the marker)
@@ -337,19 +372,22 @@ was killed (`gave_up`).
    marker still current? ── no ──► retire the job, exit
               │ yes
               ▼
+   earlier attempt still running? ── yes ──► exit; same job runs again in an hour
+              │ no
+              ▼
+   3 attempts used, or waited too long? ── yes ──► retire the job, print the manual command, notify
+              │ no
+              ▼
    reset time reached? ── no ──► exit; same job runs again in an hour
               │ yes
               ▼
    any route usable? ── no ──► exit; same job runs again in an hour
               │ yes (unknown usage counts as usable)
               ▼
-   3 attempts used? ── yes ──► retire the job, print the manual command
-              │ no
-              ▼
    hermes chat --resume <sid>  (brand-new process)
               │
               ├── failed or killed ──► same job tries again in an hour or two
-              │ succeeded: retire the job
+              │ succeeded: retire the job, notify
               ▼
    your session continues — and re-arms the chain on the next halt
 ```

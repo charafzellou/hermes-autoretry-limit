@@ -46,10 +46,13 @@ and a month-long Copilot bench once its allowance is spent. v0.4.0 makes waiting
 sturdier: one hourly job per session that a failed check can't stop, up to three
 tries for a resume that fails or is cut off, a resume message that explains the
 interruption, and providers that count as open again as soon as a call succeeds.
+Added since: `hermes autoretry status` and `cancel`, desktop notifications, a
+maximum wait, spacing between sessions that resume together, retries when a job
+can't be created, and clean-up of old jobs.
 
-Built and tested on Windows against a
-current Hermes Agent install. The end-to-end test and the hourly resume job have
-also been run on macOS. On Linux, only the unit tests run (on GitHub).
+The unit tests run on Windows, macOS and Linux for every push. The end-to-end test
+with a real Hermes was last run on macOS; earlier versions were also tested that
+way on Windows, but never on Linux.
 
 ## Retry behaviour
 
@@ -60,6 +63,8 @@ also been run on macOS. On Linux, only the unit tests run (on GitHub).
   among its exhausted windows. If the weekly window is full, waiting for the
   5-hour reset would just fail again, so the weekly reset wins. With several
   providers configured, the resume is scheduled for whichever reopens first.
+- Sessions stopped by the same limit resume at least 5 minutes apart, not all at
+  once.
 - The resumed session loads the plugin too; if it hits the limit again, the
   next resume is scheduled automatically. This repeats every window until the
   turn succeeds.
@@ -71,13 +76,33 @@ also been run on macOS. On Linux, only the unit tests run (on GitHub).
   hour by default) also caps a resumed run. A resume that fails or is cut off is
   tried again about an hour later, up to 3 times per halt. After that, the job's
   output gives the command to resume by hand.
-- To stop the loop entirely: `hermes plugins disable hermes-autoretry-limit`
-  and clear leftovers with `hermes cron list` / `hermes cron remove <job_id>`.
+- If the job can't be created, the plugin tries again every 5 minutes while Hermes
+  runs.
+- Retired jobs, their output and their scripts are removed after a week.
+
+## Commands and settings
+
+| Command | What it does |
+|---|---|
+| `hermes autoretry status` | Shows waiting sessions, their next check and the providers counted as closed |
+| `hermes autoretry cancel <session id>` | Cancels one session's resume (the beginning of the ID is enough) |
+| `hermes autoretry cancel --all` | Cancels the resume of every waiting session |
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_wait_hours` | `744` (31 days) | Longest wait before a session is no longer resumed; `0` means no maximum |
+| `notify` | `desktop` | Where to tell you that a session waits, was resumed or won't be: `desktop`, `off`, or a platform set up in Hermes, such as `telegram` |
+
+```bash
+hermes config set plugins.entries.hermes-autoretry-limit.settings.max_wait_hours 48
+```
+
+Details: "Settings" in [`docs/limitations.md`](docs/limitations.md).
 
 ## What "automatic resume" actually means
 
 For CLI/TUI sessions, the original Hermes process already exited (or
-returned control to you) the moment the turn failed there's no live
+returned control to you) the moment the turn failed: there's no live
 process left to un-block.
 
 So this plugin doesn't revive your old terminal window; it starts
@@ -86,7 +111,7 @@ saved conversation state (`hermes chat --resume <id>`). You'll
 see a new Hermes invocation happen on its own, picking up your
 conversation, not your original window unfreezing.
 
-## Provider failover (v0.3)
+## Provider failover
 
 When a subscription window closes, the plugin first lets Hermes switch the
 current turn to the next provider in your `fallback_providers` chain that
@@ -110,6 +135,10 @@ Bought extra premium requests? Delete the `"copilot"` entry from
 When the primary reopens, Hermes switches back to it at the start of the
 next turn.
 
+Check that each fallback really works in Hermes. The plugin counts one that isn't
+set up as usable, and then no resume is scheduled: see
+[`docs/limitations.md`](docs/limitations.md).
+
 ## Quick start
 
 ```bash
@@ -126,12 +155,12 @@ hermes plugins doctor hermes-autoretry-limit
 # 4. Make sure the cron scheduler is actually running, or nothing will fire
 hermes cron status
 
-# if not the Hermes gateway is not running:
+# if the Hermes gateway is not running:
 hermes gateway install        # background service (recommended)
 # or: hermes gateway run      # foreground, for testing
 ```
 
-Plugins take effect for sessions started **after** you enable them it
+Plugins take effect for sessions started **after** you enable them: this one
 won't retroactively help a session that's already running.
 
 ## Requirements
@@ -149,17 +178,19 @@ won't retroactively help a session that's already running.
   - GitHub Copilot: the Copilot login Hermes already uses. It has no usage API;
     a spent allowance is detected from the error text.
 - Hermes's cron scheduler actually running (`hermes gateway install` or
-  `hermes gateway run`) otherwise scheduled resume jobs are queued but
+  `hermes gateway run`). Otherwise, scheduled resume jobs are queued but
   never fire.
 
 ## Disabling
 
 ```bash
+hermes autoretry cancel --all    # first: a queued job still resumes its session
 hermes plugins disable hermes-autoretry-limit
 ```
 
-or delete the plugin directory entirely. Leftover scheduled resume jobs (if
-any) can be removed with `hermes cron list` / `hermes cron remove <job_id>`.
+The queued jobs retire at their next hourly run. To delete the plugin directory
+before that, remove them yourself with `hermes cron list` and
+`hermes cron remove <job_id>`.
 
 ## Docs
 

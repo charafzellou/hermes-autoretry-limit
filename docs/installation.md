@@ -86,7 +86,7 @@ Expected output:
 ```
 Plugin Doctor:
 <path>\hermes-autoretry-limit
-  manifest: hermes-autoretry-limit 0.4.0 (standalone)
+  manifest: hermes-autoretry-limit <version> (standalone)
   OK: runtime discovery, manifest parsing, import, and registration passed
   registrations: 0 tool(s), 4 hook(s)
 ```
@@ -106,7 +106,7 @@ hermes plugins list --plain --no-bundled
 You should see a line like:
 
 ```
-enabled      user     0.4.0    hermes-autoretry-limit
+enabled      user     <version>    hermes-autoretry-limit
 ```
 
 ## Step 6 — Run the unit tests (optional but recommended)
@@ -117,9 +117,8 @@ uvx pytest tests -q -p no:cacheprovider
 ```
 
 Every test should pass. GitHub also runs them on Windows, macOS and Linux for
-each push to `main` and each pull request. They don't touch the network or the
-filesystem outside a temp directory — pure-function tests of the
-classification logic, the hook wiring, and the generated cron script.
+each push to `main` and each pull request. They use a stand-in for Hermes, don't
+touch the network and only write to a temp directory.
 
 Optionally, verify against the real Hermes classifier and your live
 provider accounts (read-only). These scripts, `tests/dryrun_schedule.py` and
@@ -140,6 +139,10 @@ HERMES_PY="/Applications/Hermes Agent.app/Contents/Resources/agent-payload/venv/
 
 "$HERMES_PY" tests/probe_usage.py anthropic openai-codex zai
 # expected: each provider's usage windows and the blocking reset time
+
+"$HERMES_PY" tests/e2e_failover.py
+# expected: one "OK" line per case, then E2E OK. Takes about 4 minutes. Uses throwaway
+# Hermes homes and a fake provider; its only download is Hermes's github-copilot plugin
 ```
 
 ## Configure the fallback chain (optional, recommended)
@@ -158,7 +161,9 @@ The order you add them in is the order Hermes tries them (the primary
 hermes fallback list
 ```
 
-The plugin has no settings of its own; it reads this chain.
+The plugin reads this chain; there is no second list to maintain. Try each
+provider once in Hermes: the plugin can't tell that a fallback isn't set up (see
+[`limitations.md`](limitations.md)).
 
 ## Step 7 — Start using it
 
@@ -184,32 +189,25 @@ or, when a fallback provider can take over:
 hermes-autoretry-limit: <provider> halted; <provider>/<model> has usage left, Hermes's fallback chain switches to it (no resume scheduled)
 ```
 
-You can confirm a resume got queued at any time with:
+You also get a desktop notification when a session starts waiting. To see all
+waiting sessions at any time:
 
 ```bash
-hermes cron list
-```
-
-and inspect the dedupe marker at:
-
-```
-$HERMES_HOME/plugins/hermes-autoretry-limit/state/<session_id>.json
+hermes autoretry status
 ```
 
 ## Uninstalling
 
 ```bash
+hermes autoretry cancel --all    # first: a queued job still resumes its session
 hermes plugins disable hermes-autoretry-limit
 ```
 
-or delete the plugin directory outright. If you have any resume jobs still
-queued that you'd like to cancel:
+The queued jobs retire at their next hourly run. After that you can delete the
+plugin directory. If you delete it earlier, the jobs can no longer load the plugin
+and print an error every hour, so remove them yourself:
 
 ```bash
 hermes cron list                    # find the job id/name
 hermes cron remove <job_id>
 ```
-
-Deleting the plugin directory does **not** automatically cancel any
-already-scheduled cron jobs — remove those separately if you don't want
-them to fire.
