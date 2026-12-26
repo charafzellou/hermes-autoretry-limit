@@ -10,11 +10,13 @@ Per failed provider attempt Hermes fires, in this order and in the same process
    its own ``fallback_providers`` chain (config.yaml) to the next route, in-turn.
 2. ``api_request_error`` (Observer). Records the halt, then failover.plan_after_halt
    decides. If a route Hermes will still try this turn is usable, nothing is
-   scheduled. Otherwise ONE ``hermes cron`` resume is scheduled for the earliest
-   moment any configured route reopens.
+   scheduled. Otherwise ONE hourly ``hermes cron`` job is created, timed to the
+   earliest moment any configured route reopens.
 
 ``post_api_request`` deletes a session's pending-resume marker as soon as a call
-succeeds again, so a queued resume no-ops. The generated cron script calls
+succeeds again, so a queued job retires without resuming. Calls made by the job's own
+resume attempt don't count: ``pre_llm_call`` recognises that turn by its message, so a
+resume that dies halfway can be retried. The generated cron script calls
 :func:`run_scheduled_resume`. Returning to the primary once it reopens is Hermes's
 own restore_primary_runtime.
 """
@@ -31,7 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 try:
     from . import failover, limits, state
-    from .schedule import HOP_MINUTES, RESUME_BUFFER_SECONDS, schedule_resume_job
+    from .schedule import retire_job, schedule_resume_job
 except ImportError:
     # This file lives at the repo root, which is also the pytest rootdir: pytest
     # creates a Package node for any directory with an __init__.py and imports
@@ -58,8 +60,7 @@ except ImportError:
     failover = _load_standalone("failover")
     state = _load_standalone("state")
     _schedule = _load_standalone("schedule")
-    HOP_MINUTES = _schedule.HOP_MINUTES
-    RESUME_BUFFER_SECONDS = _schedule.RESUME_BUFFER_SECONDS
+    retire_job = _schedule.retire_job
     schedule_resume_job = _schedule.schedule_resume_job
 
 logger = logging.getLogger("plugin.claude_usage_autoresume")
@@ -73,7 +74,14 @@ _FAIL_FAST_REASON = "billing"  # outside Hermes's RETRYABLE_CLIENT_REASONS -> no
 # consumed milliseconds later by api_request_error for the same attempt.
 _PENDING: Dict[str, Tuple[float, limits.Halt]] = {}
 _PENDING_TTL_SECONDS = 60
-# A resume job firing this long before its marker's fire_at was superseded.
+# How long a fired job waits for its marker before deciding the session has moved on.
+_MARKER_GRACE_SECONDS = 10
+# Resume attempts per halt, so a session that keeps failing cannot use up quota forever.
+_MAX_RESUME_ATTEMPTS = 3
+# An attempt that never reported its end may still be running this long after its start
+# (e.g. the gateway restarted meanwhile). Just under the hourly interval.
+_ATTEMPT_BUSY_SECONDS = 55 * 60
+# A job running this long before its marker's fire_at is an hourly run ahead of the reset.
 _EARLY_SLACK_SECONDS = 120
 
 
@@ -85,9 +93,9 @@ def _iso_epoch(value: Any) -> Optional[float]:
 
 
 def _resume_still_pending(marker: Optional[Dict[str, Any]], now: float) -> bool:
-    """True while a previously scheduled resume for this session has not fired yet."""
-    reset_at = _iso_epoch((marker or {}).get("reset_at"))
-    return reset_at is not None and reset_at + RESUME_BUFFER_SECONDS > now
+    """True while a previously scheduled resume for this session is not due yet."""
+    fire_at = _iso_epoch((marker or {}).get("fire_at"))
+    return fire_at is not None and fire_at > now
 
 
 def _load_hermes_config() -> Dict[str, Any]:
@@ -206,7 +214,7 @@ def on_transform_api_error_classification(
 
 def on_api_request_error(
     *, provider: Any = None, session_id: Any = None, reason: Any = None,
-    platform: Any = None, **_kwargs: Any,
+    platform: Any = None, api_request_id: Any = None, **_kwargs: Any,
 ) -> None:
     """Observer: record the halt; schedule a resume only if no route can carry on."""
     try:
@@ -218,7 +226,8 @@ def on_api_request_error(
             return
         halt = stashed[1]
         now = time.time()
-        state.record_provider_halt(_STATE_DIR, halt.provider, halt.resume_epoch, now=now)
+        state.record_provider_halt(_STATE_DIR, halt.provider, halt.resume_epoch, now=now,
+                                   request_id=str(api_request_id or "") or None)
         sid = str(session_id or "").strip()
         if not sid:
             logger.warning("hermes-autoretry-limit: no session_id on failure payload, cannot schedule resume")
@@ -236,76 +245,197 @@ def on_api_request_error(
             logger.debug("hermes-autoretry-limit: resume already pending for session %s", sid)
             return
         resume_at = datetime.fromtimestamp(plan.resume_epoch, tz=timezone.utc)
-        job_id = schedule_resume_job(session_id=sid, resume_at=resume_at)
-        if not job_id:
-            return  # already logged; no marker, so the next halt retries scheduling
+        job = schedule_resume_job(session_id=sid, resume_at=resume_at)
+        if not job:
+            return  # already logged; marker untouched, so the next halt retries scheduling
         state.write_marker(_STATE_DIR, sid, {
             "session_id": sid, "provider": halt.provider, "source": halt.source, "mode": plan.mode,
             "reset_at": resume_at.isoformat(),
-            "fire_at": (resume_at + timedelta(seconds=RESUME_BUFFER_SECONDS)).isoformat(),
-            "job_id": job_id, "scheduled_at": datetime.now(timezone.utc).isoformat(),
+            "fire_at": job.fire_at.isoformat(), "job_id": job.job_id, "job_name": job.name,
+            "scheduled_at": datetime.now(timezone.utc).isoformat(),
             "platform": platform,
         })
         logger.info("hermes-autoretry-limit: every provider route exhausted (%s halted, %s); resume of "
                     "session %s scheduled at %s (job %s)",
-                    halt.provider, halt.source, sid, resume_at.isoformat(), job_id)
+                    halt.provider, halt.source, sid, job.fire_at.isoformat(), job.job_id)
     except Exception:
         logger.exception("hermes-autoretry-limit: on_api_request_error failed (fail-open)")
 
 
-def on_post_api_request(*, session_id: Any = None, provider: Any = None, **_kwargs: Any) -> None:
+def on_pre_llm_call(*, session_id: Any = None, turn_id: Any = None, user_message: Any = None,
+                    **_kwargs: Any) -> None:
+    """Observer: when a turn starts with the message of a running resume attempt, note its
+    turn id. The message is the only thing that reaches the plugin: turns run in Hermes's
+    long-lived backend, which does not see the resuming process's environment."""
+    try:
+        sid = str(session_id or "").strip()
+        marker = state.read_marker(_STATE_DIR, sid) if sid and turn_id else None
+        prompt = (marker or {}).get("attempt_prompt")
+        if prompt and prompt in str(user_message or ""):
+            marker["attempt_turn"] = str(turn_id)
+            state.write_marker(_STATE_DIR, sid, marker)
+    except Exception:
+        logger.exception("hermes-autoretry-limit: recognising a resume attempt failed (fail-open)")
+
+
+def _is_own_attempt(session_id: str, turn_id: Any) -> bool:
+    marker = state.read_marker(_STATE_DIR, session_id) if turn_id else None
+    return bool(marker) and marker.get("attempt_turn") == str(turn_id)
+
+
+def on_post_api_request(*, session_id: Any = None, provider: Any = None, started_at: Any = None,
+                        api_request_id: Any = None, turn_id: Any = None, **_kwargs: Any) -> None:
     """Observer: a successful call means the session is progressing again; drop its
-    pending-resume marker so the queued cron resume finds nothing to do."""
+    pending-resume marker so the queued job finds nothing to do and retires, unless the
+    call belongs to that job's own resume attempt, which may still fail. It also means the provider is open, whatever its halt record predicted."""
     try:
         _ensure_fallback_skip()  # covers walks after a successful-but-empty/truncated response
         sid = str(session_id or "").strip()
-        if sid and state.delete_marker(_STATE_DIR, sid):
+        if sid and not _is_own_attempt(sid, turn_id) and state.delete_marker(_STATE_DIR, sid):
             logger.info("hermes-autoretry-limit: session %s progressing again (via %s); "
                         "queued resume cancelled", sid, provider)
     except Exception:
-        logger.exception("hermes-autoretry-limit: on_post_api_request failed (fail-open)")
+        logger.exception("hermes-autoretry-limit: cancelling a queued resume failed (fail-open)")
+    try:
+        key = limits.normalize_provider(provider)
+        if key and state.clear_provider_halt(_STATE_DIR, key, started_at=started_at,
+                                             request_id=str(api_request_id or "") or None):
+            logger.info("hermes-autoretry-limit: %s answered; its halt record is cleared", key)
+    except Exception:
+        logger.exception("hermes-autoretry-limit: clearing a halt record failed (fail-open)")
 
 
-def _launch_resume(session_id: str) -> int:
-    proc = subprocess.run(["hermes", "chat", "-q", "Continue where we left off.", "--oneshot",
+def _resume_prompt(marker: Dict[str, Any], now: float, *, attempt: int = 1) -> str:
+    """The message that continues a halted session: the facts the model cannot know, then
+    how to pick up safely. The marker is written right at the halt, so its
+    ``scheduled_at`` is the interruption time; it is left out if unreadable. Hermes closes
+    a halted turn with a "send it again" notice, hence "still stands"."""
+    def local(epoch: float) -> str:
+        return datetime.fromtimestamp(epoch).astimezone().strftime("%Y-%m-%d %H:%M %z")
+
+    halted = _iso_epoch(marker.get("scheduled_at"))
+    interrupted = f" at {local(halted)}" if halted is not None else ""
+    retry = "The previous automatic attempt to resume it was cut off. " if attempt > 1 else ""
+    return (f"This session was interrupted by a usage limit{interrupted} and resumed automatically "
+            f"at {local(now)}. {retry}My last request still stands, even if a notice above says it was not "
+            "processed or asks me to send it again. Your last step may be incomplete. Check the "
+            "current state of files and running processes before continuing, and don't repeat "
+            "finished work. If the task was already complete, say so and stop.")
+
+
+def _launch_resume(session_id: str, prompt: str) -> int:
+    proc = subprocess.run(["hermes", "chat", "-q", prompt, "--oneshot",
                            "--resume", session_id, "-Q"], capture_output=True, text=True)
     print(proc.stdout, end="")
     if proc.returncode != 0:
         print(proc.stderr, end="")
-        print(f"\n[hermes-autoretry-limit] resume of session {session_id} exited {proc.returncode}; "
-              f"resume it manually with: hermes --resume {session_id}")
+        print(f"\n[hermes-autoretry-limit] resume of session {session_id} exited {proc.returncode}")
     return proc.returncode
 
 
-def run_scheduled_resume(session_id: str, *, now: Optional[float] = None) -> str:
-    """Entry point of the generated cron script (schedule.py, which also guards it so an
-    unexpected error never fails the cron run). Returns the outcome label."""
-    now = time.time() if now is None else now
+def _owned_marker(session_id: str, job_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    """The session's marker if ``job_name`` owns it. Looks twice: a job can fire in the
+    moment between its creation and its marker being written, and must not retire then."""
     marker = state.read_marker(_STATE_DIR, session_id)
+    if job_name and (marker or {}).get("job_name") != job_name:
+        time.sleep(_MARKER_GRACE_SECONDS)
+        marker = state.read_marker(_STATE_DIR, session_id)
+    return marker if marker and marker.get("job_name") == job_name else None
+
+
+def _retire(job_name: Optional[str]) -> None:
+    """Stop the hourly job after this run. If that fails, its next run is ``obsolete``
+    and tries again. Older one-shot jobs (no name) end on their own: nothing to do."""
+    if job_name and not retire_job(job_name):
+        print(f"[hermes-autoretry-limit] could not retire job {job_name}; it will try again in an hour")
+
+
+def _print_manual(session_id: str, note: str) -> None:
+    print(f"[hermes-autoretry-limit] {note}; resume manually with: hermes --resume {session_id}")
+
+
+def _attempt_resume(session_id: str, job_name: str, marker: Dict[str, Any], now: float) -> str:
+    """One counted resume attempt. The marker says it is running before the launch, because
+    Hermes may kill this whole run at its script timeout; the next hourly run then sees an
+    attempt that never ended. The job retires only when nothing is left to retry."""
+    attempt = int(marker.get("attempts") or 0) + 1
+    prompt = _resume_prompt(marker, now, attempt=attempt)
+    marker.update(attempts=attempt, attempt_prompt=prompt, attempt_turn=None,
+                  attempt_started_at=datetime.fromtimestamp(now, tz=timezone.utc).isoformat())
+    state.write_marker(_STATE_DIR, session_id, marker)
+    code = _launch_resume(session_id, prompt)
+
+    marker = state.read_marker(_STATE_DIR, session_id)
+    if not marker or marker.get("job_name") != job_name:
+        # The user continued the session, or it halted again and a newer job took over.
+        _retire(job_name)
+        return "resumed" if code == 0 else "obsolete"
+    if code == 0 or attempt >= _MAX_RESUME_ATTEMPTS:
+        if code != 0:
+            _print_manual(session_id, f"attempt {attempt} of {_MAX_RESUME_ATTEMPTS} failed, giving up")
+        state.delete_marker(_STATE_DIR, session_id)
+        _retire(job_name)
+        return "resumed" if code == 0 else "resume_failed"
+    for key in ("attempt_started_at", "attempt_prompt", "attempt_turn"):
+        marker.pop(key, None)
+    state.write_marker(_STATE_DIR, session_id, marker)
+    _print_manual(session_id, f"attempt {attempt} of {_MAX_RESUME_ATTEMPTS} failed, trying again in "
+                              "about an hour if a provider is usable")
+    return "resume_failed"
+
+
+def _adopt_one_shot(session_id: str, marker: Dict[str, Any], now: float) -> str:
+    """An older version's one-shot job found everything closed: hand over to an hourly job."""
+    next_check = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(hours=1)
+    job = schedule_resume_job(session_id=session_id, resume_at=next_check)
+    if not job:
+        print(f"[hermes-autoretry-limit] next-check scheduling FAILED; resume manually with: "
+              f"hermes --resume {session_id}")
+        return "hop_failed"
+    marker.update(reset_at=next_check.isoformat(), fire_at=job.fire_at.isoformat(),
+                  job_id=job.job_id, job_name=job.name)
+    state.write_marker(_STATE_DIR, session_id, marker)
+    return "hop"
+
+
+def run_scheduled_resume(session_id: str, *, job_name: Optional[str] = None,
+                         now: Optional[float] = None) -> str:
+    """Entry point of the generated cron script (schedule.py, which also guards it so an
+    unexpected error never fails the cron run). Runs every hour until the job retires.
+    Returns the outcome label."""
+    now = time.time() if now is None else now
+    marker = _owned_marker(session_id, job_name)
     if not marker or marker.get("resumed_at"):
-        return "obsolete"  # session progressed since, or another job already resumed it
+        _retire(job_name)
+        return "obsolete"  # session progressed, was already resumed, or has a newer job
+    started = _iso_epoch(marker.get("attempt_started_at"))
+    if started is not None and now - started < _ATTEMPT_BUSY_SECONDS:
+        return "busy"  # an earlier attempt may still be running
+    if int(marker.get("attempts") or 0) >= _MAX_RESUME_ATTEMPTS:  # the last one was killed
+        _print_manual(session_id, f"all {_MAX_RESUME_ATTEMPTS} resume attempts were cut off or failed")
+        state.delete_marker(_STATE_DIR, session_id)
+        _retire(job_name)
+        return "gave_up"
     fire_at = _iso_epoch(marker.get("fire_at") or marker.get("reset_at"))
     if fire_at is not None and now < fire_at - _EARLY_SLACK_SECONDS:
-        return "early"  # a later reschedule/hop owns this session now
+        return "early"  # an hourly run before the reset
     provider = str(marker.get("provider") or "")
     routes = _routes() or [failover.Route(provider, "", provider)]
     if failover.first_open_route(routes, lambda r: _route_reopen_epoch(r, now=now), now=now) is None:
-        hop_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(minutes=HOP_MINUTES)
-        job_id = schedule_resume_job(session_id=session_id, resume_at=hop_at)
-        if not job_id:
-            print(f"[hermes-autoretry-limit] next-check scheduling FAILED; resume manually with: "
-                  f"hermes --resume {session_id}")
-            return "hop_failed"
-        marker.update(reset_at=hop_at.isoformat(), job_id=job_id,
-                      fire_at=(hop_at + timedelta(seconds=RESUME_BUFFER_SECONDS)).isoformat())
-        state.write_marker(_STATE_DIR, session_id, marker)
-        return "hop"
+        return "hop" if job_name else _adopt_one_shot(session_id, marker, now)
+    if job_name:
+        return _attempt_resume(session_id, job_name, marker, now)
+    # An older version's one-shot job: one try, nothing left to retry with.
     marker["resumed_at"] = datetime.fromtimestamp(now, tz=timezone.utc).isoformat()
     state.write_marker(_STATE_DIR, session_id, marker)
-    return "resumed" if _launch_resume(session_id) == 0 else "resume_failed"
+    if _launch_resume(session_id, _resume_prompt(marker, now)) == 0:
+        return "resumed"
+    _print_manual(session_id, "resume failed")
+    return "resume_failed"
 
 
 def register(ctx) -> None:
     ctx.register_hook("transform_api_error_classification", on_transform_api_error_classification)
     ctx.register_hook("api_request_error", on_api_request_error)
+    ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_api_request", on_post_api_request)

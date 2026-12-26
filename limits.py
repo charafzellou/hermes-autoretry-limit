@@ -32,7 +32,7 @@ EXHAUSTED_PERCENT = 99.0
 # Never schedule a resume sooner than this (no hot loop on a past/near reset).
 MIN_RESUME_DELAY_SECONDS = 120
 # Known usage-limit halt but no reset time anywhere: first re-check in 30 min.
-# The resume script's 55-minute hop chain takes over from there.
+# The resume job's hourly checks take over from there.
 FALLBACK_RESUME_DELAY_SECONDS = 30 * 60
 _CACHE_TTL_SECONDS = 60
 

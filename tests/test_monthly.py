@@ -100,3 +100,10 @@ def test_post_api_request_hook_installs_wrapper(state_dir, fake_hermes):
     cch, _ = fake_hermes
     plugin.on_post_api_request(session_id="s", provider="zai")
     assert _wrapped(cch)
+
+
+def test_successful_copilot_call_lifts_the_bench(state_dir, fake_hermes):
+    cch, calls = fake_hermes
+    state.record_provider_halt(state_dir, "copilot", time.time() + 3600)
+    plugin.on_post_api_request(session_id="s", provider="github-copilot", started_at=time.time() + 1)
+    assert _walk(cch, "copilot") is False and calls == ["copilot"]

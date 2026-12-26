@@ -18,8 +18,8 @@ Detection is keyed on an explicit alias table (`_PROVIDER_ALIASES` in
   detected from the 402 `quota_exceeded` text and benched until the 1st of
   next month 00:00 UTC — GitHub's reset. If your plan resets on a personal
   billing date instead, Copilot stays benched until the calendar month rolls
-  over (lift it manually: delete `"copilot"` from
-  `state/provider_halts.json`). Hermes's fallback walk skips it via a wrapper
+  over or a Copilot call succeeds, for example as your primary provider (or
+  lift it manually: delete `"copilot"` from `state/provider_halts.json`). Hermes's fallback walk skips it via a wrapper
   around Hermes's private `_should_skip_fallback_candidate`; if a Hermes
   upgrade renames that function the plugin logs a warning and Copilot gets
   one instant 402 per walk instead.
@@ -30,13 +30,15 @@ transient usage window" boundary differs per provider. To add one, you need
 exactly three things in `limits.py`: an alias entry in `_PROVIDER_ALIASES`,
 an error-text pattern in `_TEXT_SIGNATURES`, and a fetcher branch in
 `fetch_windows()` returning a list of `Window(label, used_percent,
-reset_epoch)`.
+reset_epoch)`. A provider with a monthly allowance and no usage API goes in
+`MONTHLY_PROVIDERS` instead of getting a fetcher.
 
 The Z.AI quota endpoint is not officially documented; it is the same
 endpoint the z.ai dashboard and community tools use. If Z.AI changes its
 payload shape (the V3 "points" plans are the known risk), parsing degrades
-to an empty list — detection then falls back to error-text signatures and
-the 55-minute hop chain, which still works, just less precisely.
+to an empty list — detection then falls back to error-text signatures and the
+reset time named in the message, or a 30-minute wait if there is none. That
+still works, just less precisely.
 
 ## Shows up as a billing-style error in the transcript
 
@@ -74,8 +76,8 @@ actually serviced. See [`installation.md`](installation.md) and
 
 The infinite loop is the point, but know its cost: if an account is
 permanently blocked in a way that still *looks* like a usage limit, the
-plugin costs one failed request per window plus one quota-check per
-55-minute hop, forever. To stop it:
+plugin costs one failed request per window plus one quota check per
+provider at each hourly check, forever. To stop it:
 
 ```bash
 hermes plugins disable hermes-autoretry-limit
@@ -83,11 +85,35 @@ hermes cron list        # find leftover jobs
 hermes cron remove <job_id>
 ```
 
-A failure to *schedule* (e.g. `hermes cron create` errors out) is logged
-and no marker is written, so the next halt retries scheduling — the loop
-self-heals rather than giving up. A failed *resume attempt* prints the
-exact manual-resume command (see `schedule.py`'s
-`_RESUME_SCRIPT_TEMPLATE`); it never silently swallows a failure.
+A failure to schedule the resume (e.g. `hermes cron create` errors out) is
+logged and no marker is written, so the next halt in that session tries again.
+Once the job exists, no failed check can stop the later ones. Cron output is delivered locally, so look there if a session
+never came back.
+
+## A resume gets three attempts
+
+A resume that fails, or that Hermes stops at its cron script timeout, is tried
+again about one or two hours later, up to 3 times per halt
+(`_MAX_RESUME_ATTEMPTS` in `__init__.py`). Then the session stays stopped until
+you resume it.
+
+- **Long tasks.** A resumed turn that needs more than an hour is cut off each
+  time. Each attempt continues from what the session has saved, but a task that
+  needs more than about three hours ends up stopped. Raise the limit in
+  `config.yaml` if you run such tasks:
+
+  ```yaml
+  cron:
+    script_timeout_seconds: 14400   # 4 hours; default 3600
+  ```
+
+  With a longer limit, if the gateway also crashes during an attempt, a second
+  attempt could start while the first is still running.
+- **Quota.** All failures count the same, including ones a retry can't fix, so a
+  broken session can use up to three attempts' worth of quota.
+- **Repeated steps.** An attempt may have been cut off after doing something but
+  before saving it. The resume message asks the model to check the current state
+  first, which lowers that risk but doesn't remove it.
 
 ## Configuration lives in Hermes's fallback_providers
 
@@ -99,7 +125,7 @@ first. With no chain configured, every halt simply waits for the halted
 provider to reopen, as in v0.2.
 
 There are also no environment variable knobs: the retry buffer
-(`RESUME_BUFFER_SECONDS`), the hop interval (`HOP_MINUTES`), and the
+(`RESUME_BUFFER_SECONDS`), and the
 exhaustion threshold (`EXHAUSTED_PERCENT`) can only be changed by editing
 the source. They live at the top of `schedule.py` / `limits.py` on purpose —
 small, visible, tweakable constants.
@@ -132,11 +158,20 @@ serialize naturally through Hermes's own credential/rate-limit handling —
 but a burst of near-simultaneous resumes could itself briefly re-trip a
 short-lived rate limit. Not observed in testing, but worth knowing about.
 
-Related: with a multi-credential pool, Hermes may rotate to a healthy
-credential and keep working — the already-scheduled resume still fires
-later and sends one unnecessary "Continue where we left off." to that
-session. Harmless; cancelling the job on recovery is not implemented
-(YAGNI).
+## Halts are recorded per provider, not per credential
+
+With a multi-credential pool, one exhausted credential closes the whole provider
+in the plugin's records (`state/provider_halts.json`) until the recorded time
+passes or a newer call to that provider succeeds. Hermes normally tries the next
+credential within the same turn, and its success clears the record.
+
+Two consequences:
+
+- A resume that is already scheduled keeps its first check time, even if the
+  provider reopens earlier. The session's own next successful call cancels it.
+- If only some Copilot models still answer, their success lifts the monthly
+  bench. The next model without quota costs one failed call and benches Copilot
+  again.
 
 ## Windows-first testing
 
@@ -144,8 +179,8 @@ Developed and verified end-to-end on Windows (including the real
 `hermes cron create` / `hermes cron list` / `hermes cron remove` round
 trip). Nothing in the code is Windows-specific — paths go through
 `pathlib.Path` and `hermes_constants.get_hermes_home()` rather than
-hardcoded separators — but macOS/Linux has not yet been explicitly
-verified. If you hit a platform-specific issue, please file it.
+hardcoded separators. `tests/e2e_failover.py` and the hourly job's full cycle
+have also passed on macOS; Linux has not been verified. If you hit a platform-specific issue, please file it.
 
 ## Doesn't detect halts retroactively
 
@@ -161,7 +196,8 @@ Detection reads Hermes's usage helper (`agent.account_usage`) and reset-time
 parser (`agent.retry_utils.reset_delay_from_message`), and registers the
 `transform_api_error_classification` hook — documented or stable surfaces,
 but internal enough that a future Hermes refactor could move them. The
-failure mode is graceful: an import error inside the transform hook logs
-and declines, Hermes keeps classifying normally, and you're no worse off
-than without the plugin. The cron interaction goes through the `hermes
+failure mode is graceful: if the usage helper is missing, a warning is logged
+and detection relies on error text; any other error inside the transform hook
+is logged and declined, and Hermes classifies normally. The cron interaction
+goes through the `hermes
 cron` CLI only.

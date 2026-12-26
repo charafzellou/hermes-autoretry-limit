@@ -8,9 +8,12 @@ A (failover): primary zai -> fake server answering 429/1308; fallback_providers 
    before the ok route, no resume job, no session marker.
 B (wait): same primary, no fallback. Expect: one resume job in `hermes cron list`,
    a marker with mode=wait; the generated script says "early" (fires too soon), and
-   after back-dating the marker it says "hop" (zai still recorded as halted).
+   after back-dating the marker it says "hop" (zai still recorded as halted) with
+   still only that one job.
 C (copilot bench): fallback = [copilot (402 quota_exceeded), ok]. Run 1 tries copilot once
    and benches it until the 1st of next month 00:00 UTC; run 2 never sends copilot a request.
+D (second credential): zai has two keys and only the second has usage left. Expect: the
+   same turn succeeds on zai, and neither a halt record nor a marker is left behind.
 """
 import hashlib
 import json
@@ -110,14 +113,15 @@ def main() -> int:
         marker = json.loads(found[0].read_text(encoding="utf-8"))
         assert marker["mode"] == "wait" and marker["provider"] == "zai", marker
         assert "hermes-autoretry-limit-" in hermes(home, "cron", "list").stdout
-        script = home / "scripts" / f"autoresume_{found[0].stem}.py"
+        script, = (home / "scripts").glob(f"autoresume_{found[0].stem}-*.py")
         env = dict(os.environ, HERMES_HOME=str(home))
         run = lambda: subprocess.run([sys.executable, str(script)], env=env, capture_output=True, text=True, timeout=120).stdout
         assert run().strip().endswith(": early"), "fired 30 min early must be gated"
         marker["fire_at"] = marker["reset_at"] = "2000-01-01T00:00:00+00:00"
         found[0].write_text(json.dumps(marker), encoding="utf-8")
         assert run().strip().endswith(": hop"), "zai still recorded halted -> re-check later"
-        print("B OK: one resume scheduled; script gates 'early' and hops while closed")
+        assert hermes(home, "cron", "list").stdout.count(marker["job_name"]) == 1, "a hop must not add jobs"
+        print("B OK: one hourly job; script gates 'early' and hops while closed")
 
         # --- C: Copilot monthly bench ------------------------------------------------
         home = make_home(base, "c", "fallback_providers:\n" + COPILOT_ROUTE + OK_ROUTE)
@@ -132,8 +136,8 @@ def main() -> int:
             assert "E2E-OK" in out.stdout, out.stderr[-2000:]
             halts = json.loads((home / "plugins" / "hermes-autoretry-limit" / "state" /
                                 "provider_halts.json").read_text(encoding="utf-8"))
-            month = datetime.fromtimestamp(halts["copilot"], tz=timezone.utc)
-            assert (month.day, month.hour, month.minute) == (1, 0, 0) and halts["copilot"] > time.time(), halts
+            month = datetime.fromtimestamp(halts["copilot"]["reopens"], tz=timezone.utc)
+            assert (month.day, month.hour, month.minute) == (1, 0, 0) and halts["copilot"]["reopens"] > time.time(), halts
             start = len(log.read_text(encoding="utf-8").splitlines())
             out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
             posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
@@ -145,9 +149,29 @@ def main() -> int:
             agent_log = (home / "logs" / "agent.log").read_text(encoding="utf-8", errors="replace")
             assert "fallback skip copilot, monthly allowance spent" in agent_log, "plugin wrapper did not skip"
             print("C OK: copilot tried once, benched until", month.isoformat(), "and skipped afterwards")
+        # --- D: recovery on another credential of the halted provider -------------------
+        home = make_home(base, "d", "")
+        added = hermes(home, "auth", "add", "zai", "--type", "api-key", "--api-key", "e2e-second-account")
+        assert added.returncode == 0, added.stderr[-2000:]
+        # Hermes only rotates between keys of the same endpoint; `auth add` stored the real one.
+        auth = json.loads((home / "auth.json").read_text(encoding="utf-8"))
+        for entry in auth["credential_pool"]["zai"]:
+            entry["base_url"] = f"http://127.0.0.1:{PORT}/zai/v4"
+        (home / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+        start = len(log.read_text(encoding="utf-8").splitlines())
+        out = hermes(home, "chat", "-q", "Reply with exactly E2E-OK", "--oneshot", "-Q")
+        posts = [l for l in log.read_text(encoding="utf-8").splitlines()[start:] if l.startswith("POST")]
+        print("D requests:", posts)
+        assert "E2E-OK" in out.stdout and len(posts) >= 2, out.stderr[-2000:]
+        halts = json.loads((home / "plugins" / "hermes-autoretry-limit" / "state" /
+                            "provider_halts.json").read_text(encoding="utf-8"))
+        assert halts == {} and not markers(home), f"stale state after recovery: {halts}"
+        print("D OK: second credential answered, halt record cleared")
         print("E2E OK")
         return 0
     finally:
+        for config in base.glob("*/config.yaml"):  # each home's chats left a backend running
+            hermes(config.parent, "gateway", "stop", "--yes")
         server.terminate()
         server.wait(timeout=10)
         shutil.rmtree(base, ignore_errors=True)

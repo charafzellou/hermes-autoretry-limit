@@ -2,8 +2,8 @@
 
 A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that
 auto-resumes your Hermes session after a subscription usage limit clears —
-Claude Pro/Max (Anthropic OAuth), OpenAI Codex (ChatGPT plan), or Z.AI GLM
-Coding Plan — with no manual re-prompting required.
+Claude Pro/Max (Anthropic OAuth), OpenAI Codex (ChatGPT plan), Z.AI GLM
+Coding Plan, or GitHub Copilot — with no manual re-prompting required.
 
 If you drive Hermes with a provider subscription, you've hit this: mid-session,
 the provider says you're out of usage (5-hour or weekly window), and your
@@ -12,38 +12,65 @@ Hermes session just... stops — after burning up to 3 retries x 600 s of
 to remember to come back and manually resume it once the window resets.
 
 This plugin watches for exactly that failure, stops Hermes immediately
-(no pointless retries), asks the provider's own usage API when your blocking
-window actually reopens, and schedules Hermes to resume the session itself at
-that moment via Hermes's built-in cron scheduler — repeating every window
-until the turn succeeds.
+(no pointless retries) and lets it switch to your next fallback provider with
+usage left. If there is none, it works out when a provider reopens (from the
+provider's own usage API where there is one) and schedules Hermes to resume the
+session at that moment via Hermes's built-in cron scheduler — repeating every
+window until the turn succeeds.
+
+```mermaid
+flowchart TD
+    A[Provider call fails] --> B{Subscription<br/>usage limit?}
+    B -- No --> C[Hermes handles the error as usual]
+    B -- Yes --> D[Hermes stops retrying]
+    D --> E{Later fallback provider<br/>with usage left?}
+    E -- Yes --> F[Hermes switches to it<br/>in the same turn]
+    E -- No --> G[Schedule an hourly job,<br/>timed to the first<br/>provider to reopen]
+    G --> H{Any provider<br/>open?}
+    H -- "No: check again in an hour" --> H
+    H -- Yes --> I[Resume the session]
+    I -- Success --> J[Job retires]
+    I -- "Usage limit hit again" --> D
+    I -- "Failed or cut off:<br/>up to 3 attempts" --> H
+```
+
+If you continue the session yourself in the meantime, the pending resume is
+cancelled.
 
 ## Status
 
 Working, dog-fooded, but young. v0.2.0 added multi-provider support (Anthropic,
-OpenAI Codex, Z.AI GLM Coding Plan) and the infinite-resume chain. v0.3.0 adds
+OpenAI Codex, Z.AI GLM Coding Plan) and the infinite-resume chain. v0.3.0 added
 GitHub Copilot, failover to the next provider with usage left before waiting,
-and a month-long Copilot bench once its allowance is spent.
+and a month-long Copilot bench once its allowance is spent. v0.4.0 makes waiting
+sturdier: one hourly job per session that a failed check can't stop, up to three
+tries for a resume that fails or is cut off, a resume message that explains the
+interruption, and providers that count as open again as soon as a call succeeds.
 
 Built and tested on Windows against a
-current Hermes Agent install; not yet tested on macOS/Linux (should work
-nothing in it is Windows-specific).
+current Hermes Agent install. The end-to-end test and the hourly resume job have
+also been run on macOS; Linux is untested (nothing in it is Windows-specific).
 
 ## Retry behaviour
 
 - On a confirmed usage-window halt, the plugin makes Hermes stop after the
   first failed attempt — no 3 x 600 s retry loop. Credential rotation and
   fallback providers still get their chance first.
-- The resume is scheduled for the **blocking** window: the latest reset among
-  your exhausted windows. If the weekly window is full, waiting for the 5-hour
-  reset would just fail again, so the weekly reset wins.
+- Each provider reopens when its **blocking** window does: the latest reset
+  among its exhausted windows. If the weekly window is full, waiting for the
+  5-hour reset would just fail again, so the weekly reset wins. With several
+  providers configured, the resume is scheduled for whichever reopens first.
 - The resumed session loads the plugin too; if it hits the limit again, the
   next resume is scheduled automatically. This repeats every window until the
   turn succeeds.
-- If a scheduled resume fires while the window is still closed (unknown reset
-  time, clock drift, provider re-cap), it re-schedules its own re-check
-  ~55 minutes out and exits — every run stays seconds long, safely inside
-  Hermes's one-hour cron script timeout, so no resume is ever killed
-  mid-turn.
+- If a scheduled resume fires while every configured provider is still closed
+  (clock drift, provider re-cap), the same cron job checks again every hour. A
+  check that fails, crashes or is missed doesn't stop the next one. The job
+  retires itself once the session has resumed or moved on.
+- The resume itself runs inside the cron script, so Hermes's script timeout (one
+  hour by default) also caps a resumed run. A resume that fails or is cut off is
+  tried again about an hour later, up to 3 times per halt. After that, the job's
+  output gives the command to resume by hand.
 - To stop the loop entirely: `hermes plugins disable hermes-autoretry-limit`
   and clear leftovers with `hermes cron list` / `hermes cron remove <job_id>`.
 
@@ -77,6 +104,7 @@ Usage is read from each provider's usage API (Anthropic, Codex, Z.AI).
 Copilot is a monthly plan: it is tried while it has allowance, but once it
 reports `quota_exceeded` it is benched until the 1st of next month 00:00 UTC.
 Neither the plugin nor Hermes's fallback walk sends it a request until then.
+A successful Copilot call, for example as your primary, also lifts the bench.
 Bought extra premium requests? Delete the `"copilot"` entry from
 `state/provider_halts.json` in the plugin folder to lift the bench early.
 When the primary reopens, Hermes switches back to it at the start of the
@@ -118,6 +146,8 @@ won't retroactively help a session that's already running.
     (`https://api.z.ai/api/coding/paas/v4`; China:
     `https://open.bigmodel.cn/api/coding/paas/v4`). Quota is read from
     `/api/monitor/usage/quota/limit` on the same region's origin.
+  - GitHub Copilot: the Copilot login Hermes already uses. It has no usage API;
+    a spent allowance is detected from the error text.
 - Hermes's cron scheduler actually running (`hermes gateway install` or
   `hermes gateway run`) otherwise scheduled resume jobs are queued but
   never fire.
@@ -146,7 +176,8 @@ any) can be removed with `hermes cron list` / `hermes cron remove <job_id>`.
 
 ## License
 
-See [`LICENSE`](LICENSE).
+GNU Affero General Public License, version 3 or (at your option) any later
+version (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the full text.
 
 ## Contributing
 

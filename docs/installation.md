@@ -3,15 +3,16 @@
 ## Prerequisites
 
 1. **Hermes Agent** installed and working (`hermes --help` runs).
-2. **Anthropic OAuth login** — this plugin only does anything for sessions
-   running on a Claude Pro/Max subscription via OAuth, not a raw API key.
-   Check with:
+2. **A supported subscription login** — Claude Pro/Max (OAuth, not a raw API
+   key), OpenAI Codex (ChatGPT plan), Z.AI GLM Coding Plan, or GitHub
+   Copilot. For example, to check Anthropic:
 
    ```bash
    hermes auth list anthropic
    ```
 
-   If you're not logged in: `hermes auth add anthropic`.
+   If you're not logged in: `hermes auth add anthropic`. See the README's
+   Requirements section for the other providers.
 
 3. **Hermes's cron scheduler running.** This is the single most common
    reason people think the plugin "isn't working" — the plugin will
@@ -85,15 +86,15 @@ Expected output:
 ```
 Plugin Doctor:
 <path>\hermes-autoretry-limit
-  manifest: hermes-autoretry-limit 0.3.0 (standalone)
+  manifest: hermes-autoretry-limit 0.4.0 (standalone)
   OK: runtime discovery, manifest parsing, import, and registration passed
-  registrations: 0 tool(s), 3 hook(s)
+  registrations: 0 tool(s), 4 hook(s)
 ```
 
 If you instead see a `WARN: registration adds hook '...' not listed in
 provides_hooks` — that means `plugin.yaml`'s `provides_hooks:` list and the
 `ctx.register_hook(...)` call in `__init__.py` have drifted apart. In the
-shipped version they match (the same three hooks in both places); if you've
+shipped version they match (the same four hooks in both places); if you've
 edited the plugin, keep them in sync.
 
 ## Step 5 — Confirm the plugin appears as enabled
@@ -105,7 +106,7 @@ hermes plugins list --plain --no-bundled
 You should see a line like:
 
 ```
-enabled      user     0.3.0    hermes-autoretry-limit
+enabled      user     0.4.0    hermes-autoretry-limit
 ```
 
 ## Step 6 — Run the unit tests (optional but recommended)
@@ -120,7 +121,9 @@ filesystem outside a temp directory — pure-function tests of the
 classification logic, the hook wiring, and the generated cron script.
 
 Optionally, verify against the real Hermes classifier and your live
-provider accounts (read-only):
+provider accounts (read-only). These two scripts, and
+`tests/dryrun_schedule.py`, currently run on Windows only: they locate Hermes
+through `%LOCALAPPDATA%`.
 
 ```bash
 "$LOCALAPPDATA/hermes/hermes-agent/venv/Scripts/python.exe" tests/hermes_integration_check.py
@@ -159,12 +162,18 @@ hermes
 ```
 
 Nothing changes about your day-to-day usage. The plugin sits quietly until
-you actually hit a genuine Claude Pro/Max usage-limit halt — at which point
+you actually hit a genuine usage-limit halt — at which point
 it should log something like this to Hermes's log (or wherever your
 platform surfaces plugin log output):
 
 ```
-hermes-autoretry-limit: scheduled resume of session <id> at <reset_at> (job <job_id>)
+hermes-autoretry-limit: every provider route exhausted (<provider> halted, <source>); resume of session <id> scheduled at <time> (job <job_id>)
+```
+
+or, when a fallback provider can take over:
+
+```
+hermes-autoretry-limit: <provider> halted; <provider>/<model> has usage left, Hermes's fallback chain switches to it (no resume scheduled)
 ```
 
 You can confirm a resume got queued at any time with:

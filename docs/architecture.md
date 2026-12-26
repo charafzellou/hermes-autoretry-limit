@@ -20,8 +20,8 @@ hermes-autoretry-limit/   (repo root == plugin dir)
 │                            (primary + fallback_providers), failover vs wait.
 ├── state.py                On-disk JSON: per-session resume markers and the
 │                            per-provider halt record (provider_halts.json).
-├── schedule.py              Scheduling: writes the thin per-session resume
-│                            script and calls `hermes cron create`.
+├── schedule.py              Scheduling: writes the thin per-job resume
+│                            script, creates the hourly job and retires it.
 ├── plugin.yaml               Plugin manifest Hermes reads at discovery time.
 ├── tests/
 │   ├── conftest.py             Loads the repo root as `autoresume_plugin`.
@@ -60,13 +60,12 @@ The split follows the plugin's concerns:
 - `failover.py` / `state.py` — **decision and memory**: pure functions over
   the config dict and small JSON files; dependencies are passed in.
 - `schedule.py` — **scheduling**: depends only on the **`hermes cron
-  create` CLI** and the filesystem (`$HERMES_HOME/scripts/`) — a write-side
-  concern, and the only place this plugin has any side effect on your
-  Hermes install.
+  create` / `edit` CLI** and the filesystem (`$HERMES_HOME/scripts/`) — the only
+  place this plugin writes to your Hermes install outside its own folder.
 
 Keeping them separate means you can unit-test the classification logic
 (`tests/test_limits.py`) and hook wiring (`tests/test_hooks.py`) without
-ever touching the filesystem or shelling out to `hermes cron create` —
+shelling out to `hermes cron create` or writing outside a temp directory —
 which is exactly what the test suite does.
 
 ## Data flow
@@ -90,26 +89,32 @@ turn fails (429)
   │       ▼  (Hermes stops retrying)                 └─► stash halt in _PENDING[provider]
   │
   ├─► api_request_error hook ──► on_api_request_error()
-                                       │
-                                       ├─► marker check  (state/*.json; stale = reschedule)
-                                       │
-                                       └─► schedule_resume_job()
-                                                │
-                                                ├─► write watchdog script ────►  $HERMES_HOME/scripts/
-                                                │
-                                                └─► subprocess.run(
-                                                      ["hermes","cron","create",...]
-                                                    )                ────►  hermes cron create
-                                                                              (Hermes's cron store)
+  │                                    │
+  │                                    ├─► record the halt  (state/provider_halts.json)
+  │                                    ├─► failover.plan_after_halt()
+  │                                    │      a later route is usable ──► stop here; Hermes switches to it
+  │                                    ├─► resume already pending for this session? ──► stop here
+  │                                    ├─► schedule_resume_job()
+  │                                    │      ├─► write resume script ────►  $HERMES_HOME/scripts/
+  │                                    │      └─► hermes cron create  ────►  Hermes's cron store
+  │                                    └─► write marker  (state/<sid>.json)
+  │
+  ├─► a turn starts: pre_llm_call hook ──► on_pre_llm_call()
+  │                                    └─► if it is our own resume attempt, note its turn id in the marker
+  │
+  └─► any later successful call: post_api_request hook ──► on_post_api_request()
+                                       ├─► delete marker, unless the call is our own resume attempt's
+                                       └─► clear the provider's halt record, if older than this call
 
   ... later, when the cron scheduler ticks ...
 
-Hermes cron scheduler  ──►  runs autoresume_<sid>.py
-  (needs gateway running)      │
-                               ├─► window still closed? ──► hermes cron create next hop (+55 min), exit
-                               │
-                               └─► hermes chat --resume <sid>   (brand-new process;
-                                            │                    re-arms the chain on next halt)
+Hermes cron scheduler  ──►  autoresume_<sid>-….py  ──►  run_scheduled_resume()
+  (every hour; needs           │
+   gateway running)            ├─► no marker, already resumed, or newer job? ──► retire this job, exit
+                               ├─► before the reset, or every route closed? ──► exit (runs again in an hour)
+                               ├─► 3 attempts used? ──► retire this job, exit
+                               └─► hermes chat --resume <sid>   (brand-new process; retire on success,
+                                            │                    try again in an hour on failure)
                                             ▼
                                   your session continues
 ```
@@ -128,8 +133,9 @@ itself:
 | `httpx` (lazy import) | Hermes's own dependency | Calling the Z.AI `/api/monitor/usage/quota/limit` quota endpoint |
 | `agent.retry_utils.reset_delay_from_message` | Hermes core | Parsing reset hints from error text (fallback path) |
 | `hermes_constants.get_hermes_home` | Hermes core | Resolving `$HERMES_HOME` correctly across platforms/profiles |
-| `hermes cron create` (subprocess) | Hermes CLI | Scheduling the one-shot resume job |
-| `hermes chat --resume` (subprocess, inside the generated script) | Hermes CLI | Actually resuming the session |
+| `hermes cron create` (subprocess) | Hermes CLI | Scheduling the hourly resume job |
+| `hermes cron edit --repeat 1` (subprocess) | Hermes CLI | Retiring that job without interrupting its current run |
+| `hermes chat --resume` (subprocess, started by `run_scheduled_resume`) | Hermes CLI | Actually resuming the session |
 | `hermes_cli.config.load_config` | Hermes core | Reading `model:` and `fallback_providers` (the failover routes) |
 | `agent.chat_completion_helpers._should_skip_fallback_candidate` (**private**, wrapped) | Hermes core | Making Hermes's fallback walk skip a Copilot whose monthly allowance is spent |
 
@@ -145,13 +151,15 @@ so re-run it after a Hermes upgrade.
 
 ```yaml
 name: hermes-autoretry-limit
-version: "0.3.0"
+version: "0.4.0"
 description: >
   ...
 author: "..."
+license: AGPL-3.0-or-later
 provides_hooks:
   - transform_api_error_classification
   - api_request_error
+  - pre_llm_call
   - post_api_request
 ```
 
@@ -167,18 +175,26 @@ The only persistent state this plugin creates is:
 - `state/<session_id>.json` — one marker per session with a resume
   scheduled (wait mode only). Contents: `session_id`, `provider`, `source`
   (how the reset time was found), `mode`, `reset_at` / `fire_at` (ISO 8601),
-  `job_id` (the Hermes cron job id), `scheduled_at`, `platform`, and
-  `resumed_at` once a job resumed it. A marker only blocks new scheduling
-  while its `reset_at` is still in the future. It is deleted as soon as the
-  session makes a successful call again, which turns any queued resume job
-  into a no-op. Safe to delete by hand.
-- `state/provider_halts.json` — `{provider: epoch it reopens}` for every
-  recent halt. Expired entries are pruned. A Copilot entry lasts until the
-  1st of next month; delete it to lift the bench early.
-- `$HERMES_HOME/scripts/autoresume_<session_id>.py` — the generated
-  resume script Hermes's cron job executes. It only loads the plugin and
-  calls `run_scheduled_resume`. NOT safe to delete while a resume is
-  pending.
+  `job_id` and `job_name` (the Hermes cron job that owns the session),
+  `scheduled_at`, `platform`, and
+  once a resume was tried, `attempts` (how many since the halt). While an attempt
+  runs, or after it was killed: `attempt_started_at`, `attempt_prompt` and
+  `attempt_turn`. A marker only blocks new scheduling
+  until its `fire_at` time has passed. It is deleted as soon as the
+  session makes a successful call outside a resume attempt, or an attempt
+  succeeds, which makes any queued resume job
+  retire without resuming. Safe to delete by hand.
+- `state/provider_halts.json` — `{provider: {reopens, recorded, request}}` for
+  every recent halt: when it reopens, when the halt was recorded and which
+  request hit it. Expired entries are ignored, and pruned at the next halt. A
+  successful call removes its provider's entry if it began after the halt was
+  recorded, or is the same request retried (e.g. on another credential). A
+  Copilot entry otherwise lasts until the 1st of next month; delete it to lift
+  the bench early.
+- `$HERMES_HOME/scripts/autoresume_<session_id>-<fire_epoch>-<random>.py` — the
+  generated resume script, one per cron job. It only loads the plugin and
+  calls `run_scheduled_resume`. NOT safe to delete while its job is
+  active; not cleaned up automatically afterwards.
 
 Neither of these is tracked in git — `state/` is created on demand at
 runtime and gitignored, so a fresh clone contains no runtime state at all.

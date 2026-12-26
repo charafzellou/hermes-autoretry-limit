@@ -1,4 +1,4 @@
-"""One-shot dry-run: schedule a real `hermes cron` resume job 6 hours out using
+"""Dry-run: schedule a real hourly `hermes cron` resume job, first due in 6 hours, using
 the INSTALLED plugin, so the full write path (script -> hermes cron create) is
 exercised. Run with Hermes's interpreter:
 
@@ -7,7 +7,7 @@ exercised. Run with Hermes's interpreter:
 Clean up afterwards:
     hermes cron list            # note the job id printed below
     hermes cron remove <job_id>
-    rm "$LOCALAPPDATA/hermes/scripts/autoresume_dryrun_000.py"
+    rm "$LOCALAPPDATA/hermes/scripts/"autoresume_dryrun_000-*.py
 """
 import importlib.util
 import os

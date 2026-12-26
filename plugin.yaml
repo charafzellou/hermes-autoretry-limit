@@ -1,17 +1,19 @@
 name: hermes-autoretry-limit
-version: "0.3.0"
+version: "0.4.0"
 description: >
   Detects a subscription usage-window halt (Claude Pro/Max OAuth, OpenAI Codex
   ChatGPT plan, Z.AI GLM Coding Plan, GitHub Copilot), makes Hermes stop retrying
   the closed window and switch to the next provider in config.yaml's
   fallback_providers that still has usage. Only when every provider is exhausted
-  does it schedule a one-shot `hermes cron` resume at the earliest moment any of
-  them reopens (read from each provider's own usage API), repeating until the
-  task is done. A resume firing while everything is still closed re-checks
-  ~55 minutes later, safely inside Hermes's one-hour script timeout.
+  does it schedule an hourly `hermes cron` job, timed to the earliest moment any
+  of them reopens (read from each provider's own usage API), repeating until the
+  task is done. While everything is still closed, the same job checks again every
+  hour, and a resume that fails or is cut off is tried up to 3 times. The job
+  retires itself once the session has resumed or moved on.
 author: "hermes-autoretry-limit contributors"
-license: MIT
+license: AGPL-3.0-or-later
 provides_hooks:
   - transform_api_error_classification
   - api_request_error
+  - pre_llm_call
   - post_api_request

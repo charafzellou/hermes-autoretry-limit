@@ -4,7 +4,7 @@ This document walks through the full mechanism, in the order events
 actually happen, with references to the exact hook names and API calls
 involved.
 
-## 1. The trigger: two hooks, in order
+## 1. The trigger: Hermes's plugin hooks
 
 Hermes Agent ships a documented plugin-hook system (see Hermes's own
 `website/docs/user-guide/features/hooks.md`, or `hermes hooks` in a running
@@ -32,22 +32,32 @@ in the same process and thread (`agent/turn_api_error.py`):
    Whatever the callback returns is ignored — Hermes's own
    retry/backoff/fallback logic runs independently of the observer.
 
-`hermes-autoretry-limit` registers against both hooks:
-`on_transform_api_error_classification()` and `on_api_request_error()` in
-`__init__.py`.
+A third hook, `post_api_request` (Observer), fires after a successful call. The
+plugin uses it to cancel a pending resume once the session is progressing again,
+and to clear the halt record of the provider that answered. A fourth,
+`pre_llm_call` (Observer here: the plugin returns nothing), fires when a turn
+starts. The plugin uses it to recognise the turn of its own resume attempt.
+
+`hermes-autoretry-limit` registers against all four:
+`on_transform_api_error_classification()`, `on_api_request_error()`,
+`on_pre_llm_call()` and `on_post_api_request()` in `__init__.py`.
 
 ## 2. Decision: is this actually a usage-window halt?
 
 Every failed attempt goes through `limits.classify_halt()` (in `limits.py`):
 
 1. **Provider check.** The payload's `provider` (e.g. `anthropic`,
-   `openai-codex`, `zai`/`glm`/`z.ai`/`zhipu`) is normalized through
+   `openai-codex`, `zai`/`glm`/`z.ai`/`zhipu`, `copilot`/`github-copilot`) is
+   normalized through
    `_PROVIDER_ALIASES`. Anything else → decline (`None`).
 
 2. **Status check.** HTTP 429, or error text matching the provider's
    usage-limit signature (`_TEXT_SIGNATURES`: Anthropic "usage limit",
-   Codex `usage_limit_reached`, Z.AI codes `1308`/`1310`). Otherwise →
-   decline (a plain 5xx or a bad request is none of our business).
+   Codex `usage_limit_reached`, Z.AI codes `1308`/`1310`, Copilot
+   `quota_exceeded`). Otherwise → decline (a plain 5xx or a bad request is
+   none of our business). Copilot is decided here: matching text is a halt
+   until the 1st of next month 00:00 UTC, and a 429 without it is declined.
+   The next two steps apply to the other providers.
 
 3. **Usage API check.** The provider's usage windows are fetched (60 s
    cache; failures → empty list). If an applicable window is exhausted
@@ -62,8 +72,8 @@ Every failed attempt goes through `limits.classify_halt()` (in `limits.py`):
    text matches a signature, the reset time is parsed from the message via
    Hermes's own `agent.retry_utils.reset_delay_from_message`
    ("resets in 4hr", `resets_in_seconds`, ...). Nothing parseable → first
-   re-check in 30 minutes (the resume script's 55-minute hop chain takes
-   over from there).
+   re-check in 30 minutes. The reopening time is never set less than
+   2 minutes away.
 
 5. **Nothing matches → decline.** A short per-minute throttle is left to
    Hermes's normal retry/backoff, exactly as without the plugin.
@@ -74,8 +84,9 @@ happens. When it accepts, it returns a fail-fast verdict:
 ```python
 {"reason": "billing", "retryable": False, "should_rotate_credential": True,
  "should_fallback": True,
- "message": "<provider> subscription usage limit reached — "
-            "hermes-autoretry-limit will resume this session after HH:MM."}
+ "message": "<provider> subscription usage limit reached (reopens ~YYYY-MM-DD HH:MM). "
+            "hermes-autoretry-limit: switching to the next fallback provider if one "
+            "has usage left, otherwise resuming this session automatically."}
 ```
 
 `billing` is deliberate: it is the one built-in reason that (a) is outside
@@ -97,25 +108,34 @@ Claude 429 (usage window)  -> transform: billing/fail-fast/should_fallback (unch
                                         plan_after_halt: is codex|zai|copilot (routes AFTER anthropic) usable?
                                           yes -> mode "failover": log, schedule NOTHING
                                                  (Hermes switches the turn to that route right now)
-                                          no  -> mode "wait": ONE cron resume at
+                                          no  -> mode "wait": ONE hourly cron job timed to
                                                  min(reopen epoch of every route), min +120 s
 Codex then halts mid-turn  -> same thing, considering only routes after codex (zai, copilot)
-Any successful API call    -> post_api_request deletes state/<sid>.json, so a queued resume no-ops
-Cron fires                 -> run_scheduled_resume(sid):
-                                no marker / already resumed -> "obsolete"
-                                fired >120 s before marker fire_at -> "early" (superseded)
-                                no route usable -> schedule a +55 min re-check -> "hop"
-                                else -> `hermes chat --resume sid` (starts on the primary;
-                                        Hermes walks the chain to the open route) -> "resumed"
+Any successful API call    -> post_api_request deletes state/<sid>.json, so a queued job just retires,
+                              and clears that provider's halt record if the record is older
+                              (calls made by the job's own resume attempt keep the marker)
+Cron fires (every hour)    -> run_scheduled_resume(sid, job_name):
+                                no marker / already resumed / newer job -> retire, "obsolete"
+                                >120 s before marker fire_at -> "early" (same job runs again in an hour)
+                                no route usable -> "hop" (same job runs again in an hour)
+                                attempt still running (<55 min, no end reported) -> "busy"
+                                3 attempts already cut off -> retire, "gave_up"
+                                else -> count the attempt, `hermes chat --resume sid` (starts on the
+                                        primary; Hermes walks the chain to the open route)
+                                          succeeded -> delete marker, retire, "resumed"
+                                          failed -> "resume_failed" (tried again in an hour, 3 in total)
 Next turn, Claude reopened -> Hermes restore_primary_runtime switches back (native)
 ```
 
 The plugin never switches providers itself: the fail-fast `billing` verdict
 already makes Hermes walk its own `fallback_providers` chain, and the plugin
 only decides whether a resume is needed. Every halt is recorded in
-`state/provider_halts.json`; a route counts as usable when it has no future
+`state/provider_halts.json` until it expires or a newer call to that provider
+succeeds; a route counts as usable when it has no future
 reopen time recorded there and, for providers with a usage API, no exhausted
-window that applies to its model. Only routes AFTER the halted one count,
+window that applies to its model. Unknown usage (no usage API, or a failed
+lookup) counts as usable: trying it costs at most one fast-failing call. Only
+routes AFTER the halted one count,
 because Hermes walks the chain forward within a turn. Copilot has no usage
 API, so it is usable unless it halted; a Copilot halt benches it until the
 1st of next month 00:00 UTC (see [`limitations.md`](limitations.md)).
@@ -143,54 +163,71 @@ API, so it is usable unless it halted; a Copilot halt benches it until the
   ignored (they don't gate chat). The quota URL is always on the same
   official origin as your configured Coding Plan endpoint — a custom or
   unknown host falls back to `api.z.ai`, so your key never goes anywhere else.
+- **`copilot`** — no usage API is read. A halt is detected from the error text
+  and lasts until the 1st of next month 00:00 UTC.
 
 This is strictly more accurate than trusting whatever hint (if any) rode
 along in the failed turn's error body — it's a live, authoritative account
 query, not a guess.
 
-## 4. Scheduling the resume: Hermes's own cron system, with a 55-minute watchdog
+## 4. Scheduling the resume: Hermes's own cron system, checking every hour
 
 With a concrete resume time, `schedule.py` does two things:
 
-1. **Writes a tiny per-session resume script** to `$HERMES_HOME/scripts/`
-   (Hermes's own convention for cron-runnable scripts). The script does NOT
-   blindly resume. At fire time it:
+1. **Writes a tiny resume script for this job** to `$HERMES_HOME/scripts/`
+   (Hermes's own convention for cron-runnable scripts). The script only loads
+   the plugin and calls `run_scheduled_resume()`, which does NOT blindly
+   resume. Each time it fires:
 
-   - Fetches the provider's usage windows (via the installed plugin's
-     `limits` module).
-   - **Window open** → runs `hermes chat -q "Continue where we left off."
-     --oneshot --resume <session_id> -Q` synchronously and exits. The
-     resumed session loads this plugin too, so the whole chain re-arms
-     itself if the limit is hit again.
-   - **Window closed or unknown** → creates the NEXT one-shot cron job
-     ~55 minutes out and exits immediately.
+   - **No marker, already resumed, or the marker names a newer job** → retires
+     the job and exits (`obsolete`). It waits 10 seconds and looks again before
+     deciding a marker is missing, in case the job was only just created.
+   - **More than 2 minutes before the marker's `fire_at`** → exits (`early`).
+     These are the hourly runs ahead of the reset; they make no usage or LLM call.
+   - **An earlier attempt started less than 55 minutes ago and never reported its
+     end** → exits (`busy`), because it may still be running, for example after a
+     gateway restart.
+   - **Any configured route usable** → counts an attempt in the marker, then runs
+     `hermes chat -q "<resume message>" --oneshot --resume <session_id> -Q`
+     synchronously. Unknown usage counts as usable here too. If it succeeds, the
+     marker is deleted and the job retires (`resumed`). If it fails, the job stays
+     and tries again (see [section 6](#6-what-happens-when-a-provider-reopens)).
+     The resumed session loads this plugin as well, so if the limit is hit again
+     a new job takes over and this one retires.
+   - **Every route closed** → exits (`hop`). The same job runs again in an hour.
 
-   That hop behaviour is the watchdog: Hermes kills a `--no-agent` cron
-   script's ENTIRE process tree after `cron.script_timeout_seconds`
-   (default 3600 s) — an in-progress `hermes chat --resume` included. By
-   keeping every script run to a few seconds and chaining 55-minute checks,
-   no resume can ever be killed mid-turn, and the chain keeps polling until
-   the window genuinely reopens (covering unknown reset times, server-side
-   clock drift, or a provider re-capping you early).
+   Hermes kills a `--no-agent` cron script's ENTIRE process tree after
+   `cron.script_timeout_seconds` (default 3600 s), an in-progress
+   `hermes chat --resume` included. Re-checking in separate short runs,
+   instead of waiting inside one script, leaves a resume that full hour. Hermes
+   keeps a recurring job going by itself, so a check that fails, crashes, is
+   killed or is missed while the computer sleeps doesn't stop the next one.
 
-2. **Registers the one-shot cron job** via Hermes's documented CLI:
+   Retiring uses `hermes cron edit <job> --repeat 1`, which lets the current run
+   finish and keeps its output. `hermes cron remove` would kill the run, and the
+   session it had just resumed.
+
+2. **Registers the hourly cron job** via Hermes's documented CLI:
 
    ```bash
-   hermes cron create "<resume_at + 60s>" \
-     --name hermes-autoretry-limit-<session>-<fire_epoch> \
-     --script autoresume_<session>.py \
-     --no-agent --deliver local --failure-deliver local --repeat 1 \
-     --interpreter <the plugin's own python>
+   hermes cron create "<minute> * * * *" --timezone UTC \
+     --name hermes-autoretry-limit-<session>-<fire_epoch>-<random> \
+     --script autoresume_<session>-<fire_epoch>-<random>.py \
+     --no-agent --deliver local --failure-deliver local
    ```
 
    `--no-agent` means the job doesn't spend an LLM call of its own — it just
-   runs the script and delivers its stdout. The 60-second buffer
+   runs the script and delivers its stdout. `<minute>` is the UTC minute of the
+   resume time plus a buffer, rounded up, so one of the hourly runs lands right
+   after the reset. The 60-second buffer
    (`RESUME_BUFFER_SECONDS` in `schedule.py`) covers server-side clock
    drift: firing a minute late is harmless, firing early would just
    re-trigger the same "usage limit reached" error and waste the cron run.
-   `--failure-deliver local` keeps a crashed hop from spamming FAILURE
-   notices. Job names carry the fire time so every link of the chain is
-   distinct in `hermes cron list`.
+   `--failure-deliver local` keeps a crashed check from spamming FAILURE
+   notices. Job names are unique, because the marker uses the name to say which
+   job owns the session. There is no `--interpreter`: Hermes picks a Python that
+   can import Hermes, which the script needs to read your fallback chain and
+   usage windows.
 
 The plugin shells out to the `hermes cron create` CLI rather than importing
 Hermes's internal `cron/jobs.py` functions directly — the CLI is Hermes's
@@ -200,80 +237,119 @@ working across Hermes upgrades without needing to track internal refactors.
 ## 5. Deduping and the infinite loop
 
 The plugin keeps a marker file at `state/<session_id>.json`. Unlike a
-one-shot "already scheduled" flag, the marker only blocks while its recorded
-`reset_at` is still in the future. Once a scheduled resume has fired (or its
+one-shot "already scheduled" flag, the marker only blocks until its recorded
+`fire_at` has passed. Once a scheduled resume has fired (or its
 time has passed), the marker is stale: the next halt schedules a new resume.
+A successful call in the session deletes the marker, so a job still queued for
+it retires at its next run without resuming anything.
 
 That is the whole infinite loop:
 
-- Session hits the limit → halt detected → resume scheduled at the blocking
-  reset → Hermes stops immediately.
-- At the reset, the script resumes the session.
+- Session hits the limit with no fallback usable → halt detected → Hermes
+  stops retrying → resume scheduled for the earliest reopening.
+- At that time, the script resumes the session.
 - If the session's next turn hits the limit again (window re-exhausted, or a
   longer window is now the blocker), the marker is stale → new halt → next
   resume scheduled. Repeat forever, one failed API call per cycle.
-- The 55-minute hop chain covers the gap where the reset time was unknown or
-  wrong: it keeps checking until the window actually opens.
+- The hourly checks cover a reset time that turned out to be wrong: they go on
+  until a route actually opens.
 
-The marker records `session_id`, `provider`, the detection `source`,
-`reset_at`, the cron `job_id`, and when it was scheduled — useful for
-debugging (see [`faq-and-troubleshooting.md`](faq-and-troubleshooting.md)).
+The marker records `session_id`, `provider`, the detection `source`, `mode`,
+`reset_at`, `fire_at`, the cron `job_id` and `job_name`, `platform`, when it was scheduled,
+and, once a resume has been tried, `attempts` and the `attempt_*` fields of a
+running attempt — useful for debugging (see [`faq-and-troubleshooting.md`](faq-and-troubleshooting.md)).
 
-## 6. What happens when the window opens
+## 6. What happens when a provider reopens
 
 At the scheduled time, Hermes's cron scheduler (which requires
 `hermes gateway install` or `hermes gateway run` to be running — see
-[`installation.md`](installation.md)) runs the generated resume script. The
-window is open, so the script starts a brand-new
+[`installation.md`](installation.md)) runs the generated resume script. If a
+route is usable, it starts a brand-new
 `hermes chat --resume <session_id>` process, which:
 
 - Loads the session's full prior conversation history from Hermes's
   session store.
-- Sends one new turn ("Continue where we left off.") to nudge the model to
-  pick back up.
-- Since the blocking window has now genuinely reset, this call succeeds
-  where the original one failed.
+- Sends one new turn, built by `_resume_prompt()` in `__init__.py`, so the model
+  knows it was cut off and how long ago:
 
-If for any reason the resume attempt itself fails, the script prints a clear
-message telling you the exact command to resume manually
-(`hermes --resume <session_id>`) — it never silently swallows a failure.
+  > This session was interrupted by a usage limit at 2026-12-26 14:05 +0100 and
+  > resumed automatically at 2026-12-26 17:01 +0100. My last request still
+  > stands, even if a notice above says it was not processed or asks me to send
+  > it again. Your last step may be incomplete. Check the current state of files
+  > and running processes before continuing, and don't repeat finished work. If
+  > the task was already complete, say so and stop.
+
+  The first time is left out if the marker doesn't have it. The notice is the
+  one Hermes adds to the conversation when a turn fails.
+- Starts on the primary provider; if that is still closed, Hermes walks the
+  fallback chain to the open one.
+
+If the attempt fails, or Hermes stops it at the script timeout, the same job
+tries again at a later hourly run: up to 3 attempts per halt, counted before each
+launch. The message of a repeated attempt adds "The previous automatic attempt to
+resume it was cut off." Runs that find every route closed don't count.
+
+Normally any successful call deletes the marker, which would leave nothing to
+retry from when an attempt dies halfway. So the marker stores the message being
+sent, `pre_llm_call` notes the ID of the turn that starts with it, and successful
+calls from that turn leave the marker alone. A call from any other turn means you
+have continued the session yourself, and there are no more attempts.
+
+Every failure is printed with the exact command to resume manually
+(`hermes --resume <session_id>`). After the third one the job retires: right away
+if the attempt reported its failure (`resume_failed`), or at the next run if it
+was killed (`gave_up`).
 
 ## Summary diagram
 
 ```
- Hermes turn fails (429 usage limit)
+ Hermes turn fails (usage limit)
               │
               ▼
  on_transform_api_error_classification
    limits.classify_halt()
-      provider in {anthropic, openai-codex, zai}?
+      supported provider?
       status 429 or usage-limit text?
-      usage API: any applicable window >= 99%?
+      blocking window in the usage API, or matching text?
               │ halt → stash + fail-fast verdict (billing)
               │        (else: decline, Hermes handles it)
               ▼
  on_api_request_error (observer)
-   marker stale?  ── no ──► no-op
-              │ yes
+   record halt: state/provider_halts.json
+   usable route after the halted one?  ── yes ──► Hermes switches to it, nothing scheduled
+              │ no
               ▼
-   write $HERMES_HOME/scripts/autoresume_<sid>.py
-   hermes cron create <reset_at+60s> --script ... --no-agent
-              │
+   resume already pending?  ── yes ──► no-op
+              │ no
               ▼
+   write $HERMES_HOME/scripts/autoresume_<sid>-<fire_epoch>-<random>.py
+   hermes cron create "<minute> * * * *" --script ... --no-agent
+     (hourly; one run lands just after the earliest reopening)
    marker written: state/<sid>.json
               │
               ▼
-        ... time passes ...
+        ... time passes ...      (a successful call deletes the marker)
               │
               ▼
-   cron scheduler fires the script (needs gateway running)
+   cron scheduler fires the script every hour (needs gateway running)
               │
               ▼
-   usage API: window open? ── no ──► schedule next check +55 min, exit
+   marker still current? ── no ──► retire the job, exit
               │ yes
+              ▼
+   reset time reached? ── no ──► exit; same job runs again in an hour
+              │ yes
+              ▼
+   any route usable? ── no ──► exit; same job runs again in an hour
+              │ yes (unknown usage counts as usable)
+              ▼
+   3 attempts used? ── yes ──► retire the job, print the manual command
+              │ no
               ▼
    hermes chat --resume <sid>  (brand-new process)
               │
+              ├── failed or killed ──► same job tries again in an hour or two
+              │ succeeded: retire the job
               ▼
    your session continues — and re-arms the chain on the next halt
 ```
