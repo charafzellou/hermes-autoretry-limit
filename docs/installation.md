@@ -49,7 +49,7 @@ lookup key from the directory name — so clone it into a directory named
 exactly `hermes-autoretry-limit`:
 
 ```bash
-git clone https://github.com/<you>/hermes-autoretry-limit \
+git clone https://github.com/charafzellou/hermes-autoretry-limit \
   "$HERMES_HOME/plugins/hermes-autoretry-limit"
 ```
 

@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import NamedTuple, Optional
 
-logger = logging.getLogger("plugin.claude_usage_autoresume")
+logger = logging.getLogger("plugin.hermes_autoretry_limit")
 
 # Buffer past the provider's own reset instant, mirroring the pattern in
 # Hermes's own cron/quota_hold.py (HOLD_SLACK_SECONDS) — avoid firing one

@@ -32,7 +32,7 @@ except ImportError:  # Windows
     fcntl = None
     import msvcrt
 
-logger = logging.getLogger("plugin.claude_usage_autoresume")
+logger = logging.getLogger("plugin.hermes_autoretry_limit")
 
 _HALTS_FILE = "provider_halts.json"
 _LOCK_FILE = ".lock"
