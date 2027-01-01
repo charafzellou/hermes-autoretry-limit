@@ -41,7 +41,7 @@ Check, in order:
    log and a notification say so.
 
 5. **Check the logs directly.** The plugin logs under the logger name
-   `plugin.claude_usage_autoresume`. Depending on your Hermes logging
+   `plugin.hermes_autoretry_limit`. Depending on your Hermes logging
    config, look in Hermes's log output for lines starting with
    `hermes-autoretry-limit:`.
 

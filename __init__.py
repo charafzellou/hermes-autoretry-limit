@@ -70,7 +70,7 @@ except ImportError:
     retire_job = _schedule.retire_job
     schedule_resume_job = _schedule.schedule_resume_job
 
-logger = logging.getLogger("plugin.claude_usage_autoresume")
+logger = logging.getLogger("plugin.hermes_autoretry_limit")
 
 _STATE_DIR = Path(__file__).resolve().parent / "state"
 

@@ -14,7 +14,7 @@ import sys
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
-logger = logging.getLogger("plugin.claude_usage_autoresume")
+logger = logging.getLogger("plugin.hermes_autoretry_limit")
 
 DESKTOP, OFF = "desktop", "off"
 _TIMEOUT_SECONDS = 10

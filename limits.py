@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from urllib.parse import urlparse
 
-logger = logging.getLogger("plugin.claude_usage_autoresume")
+logger = logging.getLogger("plugin.hermes_autoretry_limit")
 
 # Hermes provider slug or alias -> canonical slug this plugin supports.
 _PROVIDER_ALIASES = {
