@@ -1,21 +1,21 @@
 # hermes-autoretry-limit
 
-A [Hermes Agent](https://github.com/NousResearch/hermes-agent) plugin that
-auto-resumes your Hermes session after a subscription usage limit clears —
-Claude Pro/Max (Anthropic OAuth), OpenAI Codex (ChatGPT plan), Z.AI GLM
-Coding Plan, or GitHub Copilot — with no manual re-prompting required.
+A Python plugin for [Hermes Agent](https://github.com/NousResearch/hermes-agent)
+that automatically resumes a session after a subscription usage limit or rate
+limit window clears: Claude Pro/Max (Anthropic OAuth), OpenAI Codex (ChatGPT
+plan), Z.AI GLM Coding Plan or GitHub Copilot.
 
-If you drive Hermes with a provider subscription, you've hit this: mid-session,
+If you drive Hermes with a provider subscription, you may have hit this: mid-session,
 the provider says you're out of usage (5-hour or weekly window), and your
-Hermes session just... stops — after burning up to 3 retries x 600 s of
+Hermes session just... stops, after burning up to 3 retries x 600 s of
 "Rate limited. Waiting 600s" on a window that is closed for hours. You have
 to remember to come back and manually resume it once the window resets.
 
 This plugin watches for exactly that failure, stops Hermes immediately
-(no pointless retries) and lets it switch to your next fallback provider with
+(no repeated retries) and lets it switch to your next fallback provider with
 usage left. If there is none, it works out when a provider reopens (from the
 provider's own usage API where there is one) and schedules Hermes to resume the
-session at that moment via Hermes's built-in cron scheduler — repeating every
+session at that moment via Hermes's built-in cron scheduler, repeating every
 window until the turn succeeds.
 
 ```mermaid
@@ -39,7 +39,7 @@ cancelled.
 
 ## Status
 
-Working, dog-fooded, but young. v0.2.0 added multi-provider support (Anthropic,
+Version 0.5.0. Working and in use by its author, but young. v0.2.0 added multi-provider support (Anthropic,
 OpenAI Codex, Z.AI GLM Coding Plan) and the infinite-resume chain. v0.3.0 added
 GitHub Copilot, failover to the next provider with usage left before waiting,
 and a month-long Copilot bench once its allowance is spent. v0.4.0 makes waiting
@@ -50,16 +50,17 @@ v0.5.0 adds `hermes autoretry status` and `cancel`, desktop notifications, a
 maximum wait, spacing between sessions that resume together, retries when a job
 can't be created, clean-up of old jobs, and a resume when a fallback doesn't work.
 
-The unit tests run on Windows, macOS and Linux for every push. The end-to-end test
+The unit tests run on Windows, macOS and Linux (Python 3.11 and 3.14) for every
+push to `main` and every pull request. The end-to-end test
 with a real Hermes was last run on macOS; earlier versions were also tested that
 way on Windows, but never on Linux.
 
 ## Retry behaviour
 
 - On a confirmed usage-window halt, the plugin makes Hermes stop after the
-  first failed attempt — no 3 x 600 s retry loop. Credential rotation and
+  first failed attempt, with no 3 x 600 s retry loop. Credential rotation and
   fallback providers still get their chance first.
-- Each provider reopens when its **blocking** window does: the latest reset
+- Each provider reopens when its blocking window does: the latest reset
   among its exhausted windows. If the weekly window is full, waiting for the
   5-hour reset would just fail again, so the weekly reset wins. With several
   providers configured, the resume is scheduled for whichever reopens first.
@@ -106,7 +107,7 @@ returned control to you) the moment the turn failed: there's no live
 process left to un-block.
 
 So this plugin doesn't revive your old terminal window; it starts
-a **new** `hermes` process at reset time that resumes the session's
+a new `hermes` process at reset time that resumes the session's
 saved conversation state (`hermes chat --resume <id>`). You'll
 see a new Hermes invocation happen on its own, picking up your
 conversation, not your original window unfreezing.
@@ -116,7 +117,7 @@ conversation, not your original window unfreezing.
 When a subscription window closes, the plugin first lets Hermes switch the
 current turn to the next provider in your `fallback_providers` chain that
 still has usage. Only when every provider is exhausted does it schedule a
-resume, at the earliest moment ANY of them reopens.
+resume, at the earliest moment any of them reopens.
 
 Configure the chain with `hermes fallback add` (order = try order), e.g.:
 
@@ -139,29 +140,35 @@ If a fallback turns out not to work, for example because it isn't set up in Herm
 or its login was revoked, the plugin schedules a resume after all and names the
 fallback in the notification.
 
-## Quick start
+## Install
+
+Clone the repository into your Hermes plugins folder. The directory name must be
+`hermes-autoretry-limit`. Find your Hermes home with `hermes doctor | grep -i home`
+and set `HERMES_HOME` to it if it is not already set.
 
 ```bash
-# 1. Copy (or symlink) this directory into your Hermes plugins folder.
-#    Find your Hermes home with: hermes doctor | grep -i home
-cp -r hermes-autoretry-limit "$HERMES_HOME/plugins/"
-
-# 2. Enable it
+git clone https://github.com/charafzellou/hermes-autoretry-limit \
+  "$HERMES_HOME/plugins/hermes-autoretry-limit"
 hermes plugins enable hermes-autoretry-limit
-
-# 3. Confirm it loads cleanly
 hermes plugins doctor hermes-autoretry-limit
 
-# 4. Make sure the cron scheduler is actually running, or nothing will fire
+# the cron scheduler must be running, or nothing will fire
 hermes cron status
-
-# if the Hermes gateway is not running:
-hermes gateway install        # background service (recommended)
-# or: hermes gateway run      # foreground, for testing
+hermes gateway install   # if it is not running; or: hermes gateway run
 ```
 
-Plugins take effect for sessions started **after** you enable them: this one
-won't retroactively help a session that's already running.
+Plugins take effect for sessions started after you enable them. A session that is
+already running is not covered.
+
+## Update
+
+```bash
+git -C "$HERMES_HOME/plugins/hermes-autoretry-limit" pull
+```
+
+Waiting sessions are kept in `state/` inside the plugin folder, which git ignores.
+A usage limit hit while Hermes is reloading plugins can be missed (see
+[`docs/limitations.md`](docs/limitations.md)).
 
 ## Requirements
 
@@ -192,24 +199,43 @@ The queued jobs retire at their next hourly run. To delete the plugin directory
 before that, remove them yourself with `hermes cron list` and
 `hermes cron remove <job_id>`.
 
+## Tests
+
+```bash
+uvx pytest tests -q -p no:cacheprovider
+```
+
+The unit tests use a stand-in for Hermes and no network. The scripts that need a
+real Hermes (`tests/e2e_failover.py`, `tests/hermes_integration_check.py`,
+`tests/probe_usage.py`) are described in
+[`docs/installation.md`](docs/installation.md).
+
+## Project structure
+
+| Path | Contents |
+|---|---|
+| `__init__.py` | Hook handlers, resume logic, CLI registration |
+| `limits.py` | Usage limit detection and usage API lookups |
+| `failover.py` | Choice between a fallback provider and waiting |
+| `schedule.py` | `hermes cron` jobs |
+| `state.py` | State files |
+| `cli.py`, `notify.py` | `hermes autoretry` command and notifications |
+| `openspec/` | Specifications (`specs/`) and archived changes, planned with OpenSpec |
+
 ## Docs
 
-- [`docs/how-it-works.md`](docs/how-it-works.md) the full mechanism: hook
+- [`docs/how-it-works.md`](docs/how-it-works.md): the full mechanism: hook
   timing, classification, the usage API call, cron scheduling, dedupe.
-- [`docs/architecture.md`](docs/architecture.md) file-by-file breakdown
+- [`docs/architecture.md`](docs/architecture.md): file-by-file breakdown
   and data flow diagram.
-- [`docs/installation.md`](docs/installation.md) step-by-step setup,
+- [`docs/installation.md`](docs/installation.md): step-by-step setup,
   verification commands, and expected output.
-- [`docs/faq-and-troubleshooting.md`](docs/faq-and-troubleshooting.md)
+- [`docs/faq-and-troubleshooting.md`](docs/faq-and-troubleshooting.md):
   common questions, failure modes, and how to debug them.
-- [`docs/limitations.md`](docs/limitations.md) what this plugin
+- [`docs/limitations.md`](docs/limitations.md): what this plugin
   deliberately does NOT do, and known edge cases.
 
 ## License
 
 GNU Affero General Public License, version 3 or (at your option) any later
 version (`AGPL-3.0-or-later`). See [`LICENSE`](LICENSE) for the full text.
-
-## Contributing
-
-Issues and PRs welcome.
