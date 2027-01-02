@@ -79,7 +79,7 @@ way on Windows, but never on Linux.
   output gives the command to resume by hand.
 - If the job can't be created, the plugin tries again every 5 minutes while Hermes
   runs.
-- Retired jobs, their output and their scripts are removed after a week.
+- Retired jobs, their output and their scripts are removed once they are at least a week old, the next time another resume job finishes.
 
 ## Commands and settings
 
